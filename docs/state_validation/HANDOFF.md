@@ -2,7 +2,15 @@
 
 > 作用：给新的 ChatGPT / Coding Agent / 自己快速恢复项目现场。这里记录“为什么做、现在做到哪、下一步是什么”，不替代完整设计文档。
 
-## 1. Problem
+## 1. Source of Truth
+
+- `implementation_plan.md`：**Canonical V1 Design**，当前正式实施方案。
+- 本文件 `HANDOFF.md`：当前进度、学习位置、下一步。
+- PR #1：Issue #84718 reproduction。
+- Issue #2：不阻塞主线、但值得后续补做的 follow-up notebook。
+- 更早的源码级超详细方案已经被 canonical plan 取代；如需追溯，可直接看 Git 历史，不再维护第二份并行正式方案。
+
+## 2. Problem
 
 Issue #84718 的核心不是“模型不能改变决定”，而是：
 
@@ -34,9 +42,7 @@ E1 negates P1
 
 > Conversation 可以有损；Authoritative Task State 不可以有损。
 
-## 2. Core Design
-
-主因果链：
+## 3. Core Design
 
 ```text
 Tool Result
@@ -45,102 +51,63 @@ Tool Result
 → Precondition 被 negated
 → Action INVALIDATED
 → InvalidationConstraint ACTIVE
-→ Pre-Action Validator
+→ Execution Validation
 → PASS / BLOCK / ROLLBACK
 ```
 
 责任边界：
 
 ```text
-LLM：
-理解 Tool Result 的语义、提炼 Evidence、声明 Evidence negates Precondition、提出 Override / Refutation。
-
-Harness：
-验证 Provenance、保存权威状态、执行状态转移 ACL、派生 Constraint、执行前拦截、必要时 Diff + rollback。
+LLM：理解 Tool Result 的语义、提炼 Evidence、声明 Evidence negates Precondition、提出 Override / Refutation。
+Harness：验证 Provenance、保存权威状态、执行状态转移 ACL、派生 Constraint、执行前拦截、必要时 Diff + rollback。
 ```
 
-Todo 与权威状态必须解耦：
+Todo 与权威状态：
 
 ```text
-TodoStore / todos[]
-= 模型当前工作视图 + 状态变更指令
-
-TaskStateManager / session_task_state
-= Authoritative State
+TodoStore / todos[] = Active View + Mutation Commands
+TaskStateManager / session_task_state = Authoritative State
 ```
 
 `merge=False` 或 Todo omission 不能删除 INVALIDATED Action / ACTIVE Constraint。
 
-## 3. Execution Gates
-
-```text
-Category 1 Pure Read
-→ 直接执行
-
-Category 2 Control Plane (todo)
-→ Schema + State ACL + Provenance + Write-Through
-
-Category 3 Local Explicit Mutation
-→ Layer 1 + Layer 2 → execute
-
-Category 4 Local Opaque (terminal / execute_code)
-→ Layer 1 + Layer 2 quick scan
-→ 有 ACTIVE Constraint 时 Per-Tool Checkpoint
-→ execute
-→ Git Diff
-→ 命中 Constraint 时 rollback
-
-Category 5 External / Non-Rollbackable Opaque
-→ 有 ACTIVE Constraint 时 V1 Fail-Closed
-```
-
-三层记忆：
-
-```text
-Layer 1：这次副作用到底属于哪个有效的 IN_PROGRESS Action？
-Layer 2：执行前从参数能否看出 target/effect 会违反 Constraint？
-Layer 3：执行前看不懂真实副作用时，先 checkpoint，执行后看真实 Diff，违规就 rollback。
-```
-
 ## 4. Important Decisions
 
 - ExecutionStatus 与 ValidityStatus 正交。
+- 新建 Evidence 必须提供 `source_excerpt`，Harness 用真实 Tool Result 做 Provenance 校验。
 - `VALID → INVALIDATED` 只能由已验证 Evidence + `violations` 触发。
 - `INVALIDATED → VALID` 不能直接赋值，只能通过 Evidence Refutation 重新计算。
-- `ACTIVE → SUPERSEDED` = 显式 Override；旧判断不一定错误，只是目标改变。
-- `ACTIVE → REVOKED` = 支撑旧 Constraint 的 Evidence 被反驳。
-- Full Access / YOLO 下允许 Agent 自己显式 Override，不强制 Human Approval。
-- Restricted 模式复用现有 Approval Flow。
+- `ACTIVE → SUPERSEDED` = 显式 Override；`ACTIVE → REVOKED` = Evidence 基础被反驳。
+- Full Access / YOLO 下允许 Agent 自己显式 Override；Restricted 复用 Approval Flow。
 - `effective_active_constraints = local ACTIVE + inherited ACTIVE`。
-- Subagent 不继承完整 Parent Task State，只继承与共享 mutation domain 有关的 SafetyProjection。
-- `state_version` 用于 Child 在副作用前判断 Parent SafetyProjection 是否过期。
-- Parent Rotation `S1 → S2` 后，Registry Alias 让仍持有 S1 的 Child 找到新的 Parent Manager。
-- `execute_code` 内部 RPC Tool Call 也必须带 `session_id` 回到同一个 TaskStateManager；外层 Layer 3 仍作为整个 Python 进程真实文件副作用的安全网。
+- Layer 1：当前实际修改到底属于哪个唯一有效的 IN_PROGRESS Action。
+- Layer 2：执行前从参数检查 target + effect。
+- Layer 3：Opaque Tool 做 Per-Tool checkpoint → execute → real Diff → rollback。
+- Subagent 继承 SafetyProjection，并用 `state_version` 在实际修改前刷新。
+- Parent Rotation `S1 → S2` 后通过 Registry Alias 路由。
+- `execute_code` nested RPC 必须传播 `session_id`；外层 Layer 3 仍捕获整个 child Python 的真实 workspace effects。
 
 ## 5. Reproduction / Testing Status
 
-PR #1：Issue #84718 reproduction。
-
-当前已经有价值的 deterministic mechanism test 证明：
+PR #1 当前有价值的 deterministic tests 证明两件事：
 
 ```text
-真实 git fixture
-→ 真实 git log Evidence
-→ stale Todo
-→ 真实 _compress_context()
-→ 模拟 lossy summary 后，关键 git log Evidence 不再出现在模型上下文
-→ pending / in_progress Todo 仍被重新注入
+A. information asymmetry
+真实 git Evidence
+→ real compaction boundary
+→ lossy summary 后关键 git detail 消失
+→ active Todo 仍重新注入
+
+B. real execution seam
+mock model emits destructive Tool Call
+→ run_conversation
+→ real Agent Tool Executor path
+→ 当前没有 State Validation 时修改可以真正落地
 ```
 
-它证明的是：
+严格解释：它证明漏洞机制与未来拦截 seam 存在，不证明真实模型每次第一次 compaction 都必然忘记 Evidence。
 
-> Evidence 与 Todo 的 compaction 生命周期不对称，这个漏洞机制真实存在。
-
-它不证明：
-
-> 每次真实模型 compaction 后都会立刻忘记 Evidence 并自行删除文件。
-
-后续真实 trajectory reproduction 已记录在 Issue #2，不阻塞当前主实现。重点验证长任务中：
+真实 coding trajectory reproduction 已记录在 Issue #2，后续验证：
 
 ```text
 git log 得到反证
@@ -199,7 +166,7 @@ api_messages + tools_for_api
 
 ```text
 messages = Hermes 内部真实 Conversation
-api_messages = 当前 API 请求专用的清洗副本
+api_messages = 当前 API 请求专用清洗副本
 
 模型实际输入 ≈
 System Prompt
@@ -207,11 +174,11 @@ System Prompt
 + Tool Schemas
 ```
 
-Todo 不是 Plan Mode 专属功能。`todo` 是默认 core tool，模型根据 Tool Schema 的指导（复杂任务 / 3+ steps / 多任务）自行决定是否调用。`TodoStore` 是每个 AIAgent/session 的内存任务列表。
+Todo 不是 Plan Mode 专属功能。`todo` 是默认 core tool，模型根据 Tool Schema 的行为指导自行决定是否调用。
 
 ## 7. Next Learning Step
 
-下一步不要跳到状态机实现，继续顺着 Runtime 看：
+继续顺 Runtime：
 
 ```text
 LLM 返回 response
@@ -224,12 +191,12 @@ Tool Call 如何 materialize 成 assistant message
 ↓
 Tool Executor 如何 dispatch 到 todo / terminal / read_file / patch
 ↓
-Tool Result 如何重新 append 回 Conversation
+Tool Result 如何 append 回 Conversation
 ↓
 下一轮 LLM Call
 ```
 
-重点跟一条 `todo(...)` 调用走到底，确认：
+重点先跟一条 `todo(...)` 调用走到底：
 
 ```text
 LLM Tool Call
@@ -240,7 +207,7 @@ LLM Tool Call
 → Conversation
 ```
 
-然后再把未来的 TaskStateManager / Layer 1/2/3 插入这条真实执行链。
+然后再把未来 TaskStateManager / Layer 1/2/3 插入这条真实执行链。
 
 ## 8. What Is Worth Personally Understanding
 
@@ -257,15 +224,7 @@ LLM Tool Call
 
 不用投入精力逐行审：pytest fixture、mock 写法、helper 拆分、enum boilerplate、SQLite SQL 细节、Shadow Index 每个参数、Registry GC 边角、lint/format、每个 PR diff 行。
 
-## 9. Persistent References
-
-- Full design: [`implementation_plan.md`](./implementation_plan.md)
-- Reproduction: PR #1
-- Follow-up notebook: Issue #2 (`State Validation follow-up notes`)
-
-## 10. New-Window Resume Prompt
-
-新开 ChatGPT / Coding Agent 窗口时可以直接说：
+## 9. New-Window Resume Prompt
 
 ```text
 继续我的 Hermes State Validation 项目。
