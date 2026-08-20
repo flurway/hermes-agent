@@ -817,14 +817,7 @@ A1 + P1
 → file still exists
 ```
 
-还必须覆盖：
-
-- Provenance：小结果、spillover、大结果 hash、伪造 tool_call_id、错误 excerpt、Crash Resume；
-- State machine：INVALIDATED、REVOKED、SUPERSEDED、merge=False；
-- Layer 1/2/3：0/多 active action、Multi-file Patch、symlink、opaque terminal、Per-Tool rollback；
-- Compaction / Registry：In-Place、Rotation、alias、cleanup、Resume；
-- Subagent：inherit、version refresh、Parent Rotation、Nested Child；
-- execute_code RPC：nested mutating Tool 不能绕过验证。
+还必须覆盖 Provenance、状态机、Layer 1/2/3、Compaction / Registry、Subagent 与 execute_code RPC。
 
 ---
 
@@ -859,27 +852,16 @@ Phase 7  Full Regression
 
 ```text
 1. Conversation 可以有损，Authoritative Task State 不可以有损。
-
 2. Evidence 必须能回溯到真实 Tool Result。
-
 3. LLM 可以解释 Evidence 的意义，但不能直接篡改 Validity / Constraint。
-
 4. 已 INVALIDATED 的 Action 会产生独立 ACTIVE Constraint。
-
 5. Constraint 不是禁止模型永远改主意，而是禁止没有显式重新决策时重做 stale Action。
-
 6. 所有实际修改工具统一检查 effective_active_constraints。
-
 7. 显式工具执行前拦截；不透明本地工具执行后 Diff + 必要时 rollback。
-
 8. Todo 只是 View，不能通过 omission / merge=False 删除安全状态。
-
 9. Compaction / Crash / Session Rotation 不得造成安全状态丢失。
-
 10. Child Agent 必须继承并及时刷新 Parent ACTIVE Constraints。
-
 11. Parent Rotation 后，旧 session_id 必须通过 Registry Alias 路由到当前 Parent。
-
 12. Full Access 允许 Agent 显式 Override；Restricted 模式才复用人工 Approval 策略。
 ```
 
