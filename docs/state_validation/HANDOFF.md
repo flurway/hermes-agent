@@ -222,7 +222,7 @@ LLM Tool Call
 7. 一次 Tool Call 从 LLM 输出到真正副作用，中间经过什么？
 8. 测试如何证明 before / after 行为？
 
-不用投入精力逐行审：pytest fixture、mock 写法、helper 拆分、enum boilerplate、SQLite SQL 细节、Shadow Index 每个参数、Registry GC 边角、lint/format、每个 PR diff 行。
+不用投入精力逐行审：pytest fixture、mock 写法、helper 拆分、enum boilerplate、SQLite SQL 细节、Shadow Index 每个参数、Registry GC 边角、lint/format、每个 PR diff 行。（以后有精力再做）
 
 ## 9. New-Window Resume Prompt
 
