@@ -41,6 +41,7 @@ from agent.tool_dispatch_helpers import (
     _plan_tool_batch_segments,
     make_tool_result_message,
 )
+from agent.state_validation_runtime import capture_tool_result_provenance
 from tools.terminal_tool import (
     get_active_env,
 )
@@ -687,7 +688,15 @@ def _run_agent_tool_execution_middleware(
         )
         _hb_thread.start()
         try:
-            return execute(final_args)
+            raw_result = execute(final_args)
+            capture_tool_result_provenance(
+                agent,
+                function_name=function_name,
+                tool_call_id=tool_call_id,
+                raw_result=raw_result,
+                effective_task_id=effective_task_id,
+            )
+            return raw_result
         finally:
             _hb_stop.set()
             _hb_thread.join(timeout=2.0)

@@ -116,6 +116,41 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
     return result.get("returncode", 1) == 0
 
 
+def persist_tool_result_for_provenance(
+    content: str,
+    tool_use_id: str,
+    env=None,
+) -> str | None:
+    """Persist an exact raw Tool Result under a provenance-only path.
+
+    The filename is intentionally different from ``maybe_persist_tool_result``
+    so later model-facing persistence cannot overwrite the authoritative raw
+    bytes with a guardrail-annotated or otherwise shaped representation.
+    """
+    if env is None:
+        return None
+
+    storage_dir = _resolve_storage_dir(env)
+    provenance_id = f"{tool_use_id}.state-validation.raw"
+    remote_path = f"{storage_dir}/{_safe_result_filename(provenance_id)}"
+    try:
+        if _write_to_sandbox(content, remote_path, env):
+            logger.info(
+                "Persisted State Validation Tool Result provenance: %s (%d chars -> %s)",
+                tool_use_id,
+                len(content),
+                remote_path,
+            )
+            return remote_path
+    except Exception as exc:
+        logger.warning(
+            "State Validation provenance write failed for %s: %s",
+            tool_use_id,
+            exc,
+        )
+    return None
+
+
 def _build_persisted_message(
     preview: str,
     has_more: bool,
