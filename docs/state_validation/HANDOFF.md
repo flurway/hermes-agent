@@ -176,38 +176,131 @@ System Prompt
 
 Todo 不是 Plan Mode 专属功能。`todo` 是默认 core tool，模型根据 Tool Schema 的行为指导自行决定是否调用。
 
-## 7. Next Learning Step
-
-继续顺 Runtime：
+### C. LLM Response → Canonical Tool Intent
 
 ```text
-LLM 返回 response
+provider-specific raw response
+→ agent._get_transport().normalize_response(response)
+→ normalized assistant_message
+   ├── content
+   ├── finish_reason
+   └── tool_calls[]
+```
+
+Conversation Loop 不需要重新从 assistant 文本里“猜” Tool Call；不同 provider 的结构先由 Transport 层统一成 `assistant_message.tool_calls`。
+
+当 `assistant_message.tool_calls` 非空时进入工具分支，并在执行前完成协议层校验：
+
+```text
+Tool Call IDs uniquify
+→ tool name repair / valid_tool_names validation
+→ arguments 规范化为 JSON string
+→ json.loads 校验
+→ delegate cap / duplicate call guardrails
+```
+
+这层 validation 只保证 Tool Call 协议合法，不等于 State Validation：
+
+```text
+现有 protocol validation：
+工具存在吗？参数 JSON 合法吗？调用结构合法吗？
+
+未来 State Validation：
+当前 Task State 下，这个真实 action 还允许执行吗？
+是否命中 ACTIVE InvalidationConstraint？
+```
+
+通过协议检查后：
+
+```text
+assistant_message                  # runtime object
+→ agent._build_assistant_message(...)
+→ assistant_msg                    # Conversation representation
+→ append_message(messages, assistant_msg)
+→ _flush_messages_to_session_db(...)
+→ 确认 Tool Call intent 已 canonical persistence
+→ 才允许产生真实 side effect
+```
+
+关键 invariant：
+
+> Tool Call intent 先进入 canonical Conversation / SessionDB，再允许真实工具副作用发生。
+
+如果 pre-execution persistence 失败，Hermes 会停止这一轮，不执行 side-effecting tool。
+
+### D. Canonical Tool Intent → Tool Executor Seam
+
+持久化成功后：
+
+```text
+agent._execute_tool_calls(...)
+→ agent/tool_executor.py
+→ parse args / Tool Search unwrap
+→ tool request/execution middleware
+→ pre_tool_call hooks
+→ existing tool guardrails
+→ _authorized_dispatch(final_args)
+→ execute(final_args)
+→ agent._invoke_tool(...)
+→ concrete tool implementation
+```
+
+`final_args` 很重要：模型最初生成的 arguments 可能被 Relay / middleware / plugin 改写，真正应该做 Execution Validation 的对象应是“马上要执行的最终意图”，即 `function_name + final_args`，而不是更早的原始模型参数。
+
+因此当前最清晰的 State Validation 插入语义是：
+
+```text
+Model Intent
+assistant_message.tool_calls
+
+↓ protocol validation + persistence
+
+Canonical Tool Intent
+assistant_msg / SessionDB
+
+↓ middleware / argument rewrite
+
+Authorized Execution Intent
+function_name + final_args
+
+↓ State Validation 应在这里或紧邻这里
+
+agent._invoke_tool(...)
 ↓
-Hermes 如何区分普通 assistant text 与 Tool Call
+real side effect
+```
+
+PR #1 已证明 destructive action 的真实路径会经过这一执行 seam。
+
+## 7. Next Learning Step
+
+继续顺 Tool Executor，不再回头扩展 provider 层：
+
+```text
+agent._execute_tool_calls(...)
 ↓
-Tool Call 如何 materialize 成 assistant message
+为什么选择 sequential / concurrent
 ↓
-如何进入 agent/tool_executor.py
+sequential / concurrent executor 各自负责什么
 ↓
-Tool Executor 如何 dispatch 到 todo / terminal / read_file / patch
+_run_tool / _run_agent_tool_execution_middleware 的层次关系
+↓
+_authorized_dispatch(final_args)
+↓
+execute(final_args)
+↓
+agent._invoke_tool(...)
+↓
+具体 todo handler
+↓
+TodoStore.write/read
 ↓
 Tool Result 如何 append 回 Conversation
 ↓
 下一轮 LLM Call
 ```
 
-重点先跟一条 `todo(...)` 调用走到底：
-
-```text
-LLM Tool Call
-→ Tool Executor
-→ todo handler
-→ TodoStore.write/read
-→ Tool Result
-→ Conversation
-```
-
-然后再把未来 TaskStateManager / Layer 1/2/3 插入这条真实执行链。
+重点仍然只跟一条 `todo(...)` 调用走到底，然后再把未来 TaskStateManager / Layer 1/2/3 插入这条真实执行链。
 
 ## 8. What Is Worth Personally Understanding
 
@@ -235,5 +328,6 @@ LLM Tool Call
 4. Issue #2
 
 以这些内容作为当前项目状态的 source of truth。
-我们上次已经看到 LLM request 发出去；下一步从“LLM response 如何被识别为 Tool Call，并进入 Tool Executor”继续，一次只讲一个阶段。
+我们上次已经看到：LLM response 经 Transport normalize 成 assistant_message.tool_calls；Conversation Loop 做 Tool Call 协议校验并在副作用前持久化；随后进入 agent/tool_executor.py 的 middleware / authorized dispatch seam。
+下一步从 execute_tool_calls_sequential / execute_tool_calls_concurrent 的职责，以及 _run_tool → _authorized_dispatch(final_args) → execute → agent._invoke_tool 的层次关系继续，一次只讲一个阶段。
 ```
