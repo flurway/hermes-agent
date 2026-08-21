@@ -42,6 +42,10 @@ from agent.tool_dispatch_helpers import (
     make_tool_result_message,
 )
 from agent.state_validation_gates import validate_pre_execution
+from agent.state_validation_opaque import (
+    finalize_opaque_tool_audit,
+    prepare_opaque_tool_audit,
+)
 from agent.state_validation_runtime import capture_tool_result_provenance
 from tools.terminal_tool import (
     get_active_env,
@@ -596,6 +600,29 @@ def _run_agent_tool_execution_middleware(
                 return
             begin_execution(callback)
 
+        def _return_state_validation_block(
+            validation_block,
+            *,
+            advance_start: bool,
+        ) -> str:
+            if advance_start:
+                _advance_start_order()
+            state["blocked"] = True
+            result = validation_block.to_tool_result()
+            _emit_terminal_post_tool_call(
+                agent,
+                function_name=function_name,
+                function_args=final_args,
+                result=result,
+                effective_task_id=effective_task_id,
+                tool_call_id=tool_call_id,
+                status="blocked",
+                error_type="state_validation_block",
+                error_message=validation_block.reason,
+                middleware_trace=list(state["middleware_trace"]),
+            )
+            return result
+
         block_message = scope_block
         block_error_type = "tool_scope_block"
         if block_message is None:
@@ -638,22 +665,10 @@ def _run_agent_tool_execution_middleware(
                 effective_task_id=effective_task_id,
             )
             if state_validation_block is not None:
-                _advance_start_order()
-                state["blocked"] = True
-                result = state_validation_block.to_tool_result()
-                _emit_terminal_post_tool_call(
-                    agent,
-                    function_name=function_name,
-                    function_args=final_args,
-                    result=result,
-                    effective_task_id=effective_task_id,
-                    tool_call_id=tool_call_id,
-                    status="blocked",
-                    error_type="state_validation_block",
-                    error_message=state_validation_block.reason,
-                    middleware_trace=list(state["middleware_trace"]),
+                return _return_state_validation_block(
+                    state_validation_block,
+                    advance_start=True,
                 )
-                return result
 
         guardrail_decision = None
         if block_message is None:
@@ -691,6 +706,18 @@ def _run_agent_tool_execution_middleware(
             )
             return result
 
+        opaque_audit, opaque_audit_block = prepare_opaque_tool_audit(
+            agent,
+            function_name=function_name,
+            final_args=final_args,
+            effective_task_id=effective_task_id,
+        )
+        if opaque_audit_block is not None:
+            return _return_state_validation_block(
+                opaque_audit_block,
+                advance_start=True,
+            )
+
         if function_name == "memory":
             agent._turns_since_memory = 0
         elif function_name == "skill_manage":
@@ -714,7 +741,24 @@ def _run_agent_tool_execution_middleware(
         )
         _hb_thread.start()
         try:
-            raw_result = execute(final_args)
+            try:
+                raw_result = execute(final_args)
+            except BaseException:
+                if opaque_audit is not None:
+                    runtime_block = finalize_opaque_tool_audit(opaque_audit)
+                    if runtime_block is not None:
+                        return _return_state_validation_block(
+                            runtime_block,
+                            advance_start=False,
+                        )
+                raise
+            if opaque_audit is not None:
+                runtime_block = finalize_opaque_tool_audit(opaque_audit)
+                if runtime_block is not None:
+                    return _return_state_validation_block(
+                        runtime_block,
+                        advance_start=False,
+                    )
             capture_tool_result_provenance(
                 agent,
                 function_name=function_name,

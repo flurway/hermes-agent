@@ -927,6 +927,331 @@ class CheckpointManager:
             logger.debug("Checkpoint failed (non-fatal): %s", e)
             return False
 
+    def take_tool_checkpoint(
+        self,
+        working_dir: str,
+        reason: str = "state validation before opaque tool",
+    ) -> Dict:
+        """Take a required per-tool checkpoint for State Validation.
+
+        Unlike :meth:`ensure_checkpoint`, this operation intentionally ignores
+        the user-facing ``checkpoints`` toggle and never uses per-turn dedup:
+        every opaque tool must have its own immediate baseline.  Failure is
+        reported to the caller so the safety gate can fail closed.
+        """
+        if self._git_available is None:
+            self._git_available = shutil.which("git") is not None
+        if not self._git_available:
+            return {"success": False, "error": "git is required for runtime auditing"}
+
+        abs_dir = str(_normalize_path(working_dir))
+        if abs_dir in {"/", str(Path.home())}:
+            return {
+                "success": False,
+                "error": f"checkpoint directory is too broad: {abs_dir}",
+            }
+        if not Path(abs_dir).is_dir():
+            return {
+                "success": False,
+                "error": f"checkpoint directory does not exist: {abs_dir}",
+            }
+        if _dir_file_count(abs_dir) > _MAX_FILES:
+            return {
+                "success": False,
+                "error": f"checkpoint directory exceeds {_MAX_FILES} files: {abs_dir}",
+            }
+
+        try:
+            self._take(abs_dir, reason)
+            store = _store_path(CHECKPOINT_BASE)
+            dir_hash = _project_hash(abs_dir)
+            index_file = _index_path(store, dir_hash)
+            ref = _ref_name(dir_hash)
+
+            # _take() returns False both for a genuine failure and for a tree
+            # identical to the current ref.  Independently stage and compare
+            # tree ids so only the latter is accepted as a valid baseline.
+            ok_add, _, add_error = _run_git(
+                ["add", "-A"],
+                store,
+                abs_dir,
+                timeout=_GIT_TIMEOUT * 2,
+                index_file=index_file,
+            )
+            if not ok_add:
+                return {
+                    "success": False,
+                    "error": f"could not stage runtime checkpoint: {add_error}",
+                }
+            if self.max_file_size_mb > 0:
+                self._drop_oversize_from_index(store, abs_dir, index_file)
+
+            ok_tree, current_tree, tree_error = _run_git(
+                ["write-tree"], store, abs_dir, index_file=index_file
+            )
+            if not ok_tree or not current_tree:
+                return {
+                    "success": False,
+                    "error": f"could not write runtime checkpoint tree: {tree_error}",
+                }
+
+            ok_ref, commit_hash, _ = _run_git(
+                ["rev-parse", "--verify", ref + "^{commit}"],
+                store,
+                abs_dir,
+                allowed_returncodes={128},
+            )
+            if ok_ref and commit_hash:
+                ok_ref_tree, ref_tree, ref_error = _run_git(
+                    ["rev-parse", commit_hash + "^{tree}"], store, abs_dir
+                )
+                if not ok_ref_tree or ref_tree != current_tree:
+                    return {
+                        "success": False,
+                        "error": (
+                            "runtime checkpoint does not match the current tree: "
+                            f"{ref_error or abs_dir}"
+                        ),
+                    }
+            else:
+                # An empty directory has no first commit under the normal
+                # checkpoint policy.  State Validation still needs an empty
+                # baseline so creations can be detected and removed.
+                ok_commit, commit_hash, commit_error = _run_git(
+                    ["commit-tree", current_tree, "-m", reason, "--no-gpg-sign"],
+                    store,
+                    abs_dir,
+                    index_file=index_file,
+                )
+                if not ok_commit or not commit_hash:
+                    return {
+                        "success": False,
+                        "error": f"could not create runtime checkpoint: {commit_error}",
+                    }
+                ok_update, _, update_error = _run_git(
+                    ["update-ref", ref, commit_hash], store, abs_dir
+                )
+                if not ok_update:
+                    return {
+                        "success": False,
+                        "error": f"could not publish runtime checkpoint: {update_error}",
+                    }
+
+            _touch_project(store, abs_dir)
+            return {
+                "success": True,
+                "working_dir": abs_dir,
+                "commit_hash": commit_hash,
+            }
+        except Exception as exc:
+            logger.exception("Required runtime checkpoint failed for %s", abs_dir)
+            return {"success": False, "error": str(exc)}
+
+    def diff_tool_changes(self, working_dir: str, commit_hash: str) -> Dict:
+        """Return structured filesystem effects since a tool checkpoint."""
+        hash_err = _validate_commit_hash(commit_hash)
+        if hash_err:
+            return {"success": False, "error": hash_err}
+
+        abs_dir = str(_normalize_path(working_dir))
+        store = _store_path(CHECKPOINT_BASE)
+        if not (store / "HEAD").exists():
+            return {"success": False, "error": "No checkpoint store exists"}
+
+        ok_commit, _, commit_error = _run_git(
+            ["cat-file", "-e", commit_hash + "^{commit}"], store, abs_dir
+        )
+        if not ok_commit:
+            return {
+                "success": False,
+                "error": f"runtime checkpoint not found: {commit_error or commit_hash}",
+            }
+
+        dir_hash = _project_hash(abs_dir)
+        index_file = _index_path(store, dir_hash)
+        ref = _ref_name(dir_hash)
+        ok_add, _, add_error = _run_git(
+            ["add", "-A"],
+            store,
+            abs_dir,
+            timeout=_GIT_TIMEOUT * 2,
+            index_file=index_file,
+        )
+        if not ok_add:
+            return {
+                "success": False,
+                "error": f"could not stage runtime changes: {add_error}",
+            }
+        if self.max_file_size_mb > 0:
+            self._drop_oversize_from_index(store, abs_dir, index_file)
+
+        ok_diff, names_out, diff_error = _run_git(
+            ["diff", "--cached", "--name-status", "-z", "-M", commit_hash, "--"],
+            store,
+            abs_dir,
+            index_file=index_file,
+        )
+        _run_git(
+            ["read-tree", ref],
+            store,
+            abs_dir,
+            index_file=index_file,
+            allowed_returncodes={128},
+        )
+        if not ok_diff:
+            return {
+                "success": False,
+                "error": f"could not diff runtime changes: {diff_error}",
+            }
+
+        fields = names_out.split("\0") if names_out else []
+        changes: List[Dict] = []
+        index = 0
+        while index < len(fields):
+            status = fields[index]
+            index += 1
+            if not status:
+                continue
+            if index >= len(fields):
+                return {"success": False, "error": "malformed runtime diff output"}
+            source_rel = fields[index]
+            index += 1
+            code = status[:1]
+            source_filesystem_path = os.path.normcase(
+                os.path.abspath(Path(abs_dir) / source_rel)
+            )
+            source = os.path.normcase(os.path.realpath(source_filesystem_path))
+
+            if code in {"R", "C"}:
+                if index >= len(fields):
+                    return {"success": False, "error": "malformed rename diff output"}
+                destination_rel = fields[index]
+                index += 1
+                destination_filesystem_path = os.path.normcase(
+                    os.path.abspath(Path(abs_dir) / destination_rel)
+                )
+                destination = os.path.normcase(
+                    os.path.realpath(destination_filesystem_path)
+                )
+                changes.append(
+                    {
+                        "status": status,
+                        "effect": "move" if code == "R" else "create",
+                        "path": source,
+                        "filesystem_path": source_filesystem_path,
+                        "destination": destination,
+                        "filesystem_destination": destination_filesystem_path,
+                    }
+                )
+                continue
+
+            effect = {
+                "A": "create",
+                "D": "delete",
+                "M": "modify",
+                "T": "modify",
+                "U": "modify",
+            }.get(code, "modify")
+            changes.append(
+                {
+                    "status": status,
+                    "effect": effect,
+                    "path": source,
+                    "filesystem_path": source_filesystem_path,
+                }
+            )
+
+        return {"success": True, "working_dir": abs_dir, "changes": changes}
+
+    def restore_tool_checkpoint(self, working_dir: str, commit_hash: str) -> Dict:
+        """Restore an opaque tool's tree exactly to its required baseline."""
+        changes_result = self.diff_tool_changes(working_dir, commit_hash)
+        if not changes_result.get("success"):
+            return changes_result
+
+        abs_dir = str(_normalize_path(working_dir))
+        root = Path(abs_dir)
+        cleanup_parents: Set[Path] = set()
+        for change in changes_result.get("changes", []):
+            candidates: List[str] = []
+            if change.get("effect") == "create":
+                candidates.append(
+                    str(
+                        change.get("filesystem_destination")
+                        or change.get("filesystem_path")
+                        or ""
+                    )
+                )
+            elif change.get("effect") == "move" and change.get("destination"):
+                candidates.append(
+                    str(
+                        change.get("filesystem_destination")
+                        or change.get("destination")
+                    )
+                )
+            for raw_path in candidates:
+                if not raw_path:
+                    continue
+                target = Path(raw_path)
+                try:
+                    target.relative_to(root)
+                except ValueError:
+                    return {
+                        "success": False,
+                        "error": f"runtime rollback path escaped checkpoint root: {target}",
+                    }
+                try:
+                    if target.is_file() or target.is_symlink():
+                        target.unlink()
+                        cleanup_parents.add(target.parent)
+                except OSError as exc:
+                    return {
+                        "success": False,
+                        "error": f"could not remove tool-created path {target}: {exc}",
+                    }
+
+        # A file may have been replaced by a directory.  Remove empty parents
+        # bottom-up so checkout can recreate the baseline file at that path.
+        for directory in sorted(cleanup_parents, key=lambda item: len(item.parts), reverse=True):
+            current = directory
+            while current != root:
+                try:
+                    current.rmdir()
+                except OSError:
+                    break
+                current = current.parent
+
+        store = _store_path(CHECKPOINT_BASE)
+        index_file = _index_path(store, _project_hash(abs_dir))
+        ok_restore, _, restore_error = _run_git(
+            ["checkout", commit_hash, "--", "."],
+            store,
+            abs_dir,
+            timeout=_GIT_TIMEOUT * 2,
+            index_file=index_file,
+        )
+        if not ok_restore:
+            return {
+                "success": False,
+                "error": f"runtime rollback checkout failed: {restore_error}",
+            }
+
+        verification = self.diff_tool_changes(abs_dir, commit_hash)
+        if not verification.get("success"):
+            return verification
+        remaining = verification.get("changes", [])
+        if remaining:
+            return {
+                "success": False,
+                "error": "runtime rollback verification found remaining changes",
+                "changes": remaining,
+            }
+        return {
+            "success": True,
+            "working_dir": abs_dir,
+            "restored_to": commit_hash,
+        }
+
     def list_checkpoints(self, working_dir: str) -> List[Dict]:
         """List available checkpoints for a directory (most recent first)."""
         abs_dir = str(_normalize_path(working_dir))

@@ -47,9 +47,10 @@ def capture_tool_result_provenance(
 ) -> bool:
     """Best-effort capture of one *real* returned Tool Result.
 
-    This function is called immediately after ``execute(final_args)`` returns.
-    Therefore ``raw_result`` is the executor callback's actual return value,
+    This function is called with ``execute(final_args)``'s actual return value,
     before Hermes adds guardrail observations or shapes the result for the LLM.
+    Opaque tools are captured only after their Phase 4 runtime audit accepts the
+    effects, so a rolled-back tool result cannot become authoritative evidence.
 
     Capture is deliberately fail-open: state-validation bookkeeping must never
     turn a successful tool call into a failed tool call while the feature is
