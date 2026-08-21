@@ -102,6 +102,41 @@ def _seed_constraint(
     )
 
 
+def _seed_global_constraint(
+    manager: TaskStateManager,
+    *,
+    effect: MutationEffect,
+):
+    manager.ensure_action(
+        "A-stale",
+        f"Unsafe global {effect.value}",
+        preconditions=[Precondition("P1", "global mutation is safe")],
+        prohibited_effects=[effect],
+    )
+    raw = f"authoritative evidence globally forbids {effect.value}"
+    manager.record_tool_result_provenance(
+        tool_call_id="call-evidence",
+        tool_name="terminal",
+        canonical_result=raw,
+    )
+    manager.record_verified_evidence(
+        Evidence(
+            id="E1",
+            tool_name="terminal",
+            fact=raw,
+            source_tool_call_id="call-evidence",
+            source_excerpt=raw,
+        )
+    )
+    manager.invalidate_action(
+        action_id="A-stale",
+        precondition_id="P1",
+        evidence_id="E1",
+        invalidation_reason="verified evidence forbids the global effect",
+        prohibited_effects=[effect],
+    )
+
+
 def _patch_middleware(monkeypatch):
     monkeypatch.setattr(
         file_tools,
@@ -145,6 +180,194 @@ def _run_terminal(agent, project, execute):
     )
 
 
+def test_mutation_terminal_without_constraints_still_requires_active_action(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    agent = _RuntimeAgent(db)
+    _patch_middleware(monkeypatch)
+    executed = []
+
+    managed = tool_executor._run_agent_tool_execution_middleware(
+        agent,
+        function_name="terminal",
+        function_args={"command": "touch output.txt", "workdir": str(project)},
+        effective_task_id="default",
+        tool_call_id="call-terminal",
+        execute=lambda args: executed.append(dict(args)),
+    )
+
+    assert executed == []
+    assert managed.blocked is True
+    assert json.loads(managed.result)["state_validation"]["layer"] == "layer1_active_action"
+
+
+def test_mutation_terminal_without_constraints_executes_with_valid_active_action(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    agent = _RuntimeAgent(db)
+    _seed_valid_active_action(TaskStateManager(db, "state-validation"))
+    _patch_middleware(monkeypatch)
+    created = project / "output.txt"
+    executed = []
+
+    def execute(args):
+        executed.append(dict(args))
+        created.write_text("ok")
+        return "created"
+
+    managed = tool_executor._run_agent_tool_execution_middleware(
+        agent,
+        function_name="terminal",
+        function_args={"command": "touch output.txt", "workdir": str(project)},
+        effective_task_id="default",
+        tool_call_id="call-terminal",
+        execute=execute,
+    )
+
+    assert len(executed) == 1
+    assert managed.blocked is False
+    assert created.read_text() == "ok"
+
+
+def test_pure_read_terminal_bypasses_mutation_layer1(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_constraint(
+        manager,
+        target=str(project / "checkout.py"),
+        effect=MutationEffect.DELETE,
+    )
+    _patch_middleware(monkeypatch)
+    executed = []
+
+    managed = tool_executor._run_agent_tool_execution_middleware(
+        agent,
+        function_name="terminal",
+        function_args={"command": "git status --short", "workdir": str(project)},
+        effective_task_id="default",
+        tool_call_id="call-status",
+        execute=lambda args: executed.append(dict(args)) or "clean",
+    )
+
+    assert len(executed) == 1
+    assert managed.blocked is False
+    assert managed.result == "clean"
+
+
+def test_simple_rm_quick_scan_blocks_before_execution(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    checkout = project / "checkout.py"
+    checkout.write_text("original")
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_constraint(manager, target=str(checkout), effect=MutationEffect.DELETE)
+    _patch_middleware(monkeypatch)
+    executed = []
+
+    managed = tool_executor._run_agent_tool_execution_middleware(
+        agent,
+        function_name="terminal",
+        function_args={"command": "rm checkout.py", "workdir": str(project)},
+        effective_task_id="default",
+        tool_call_id="call-rm",
+        execute=lambda args: executed.append(dict(args)),
+    )
+
+    assert executed == []
+    assert managed.blocked is True
+    assert checkout.read_text() == "original"
+    assert json.loads(managed.result)["state_validation"]["layer"] == "layer2_static_effect"
+
+
+def test_simple_mv_quick_scan_blocks_before_execution(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    source = project / "checkout.py"
+    source.write_text("original")
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_constraint(manager, target=str(source), effect=MutationEffect.MOVE)
+    _patch_middleware(monkeypatch)
+    executed = []
+
+    managed = tool_executor._run_agent_tool_execution_middleware(
+        agent,
+        function_name="terminal",
+        function_args={
+            "command": "mv checkout.py archived.py",
+            "workdir": str(project),
+        },
+        effective_task_id="default",
+        tool_call_id="call-mv",
+        execute=lambda args: executed.append(dict(args)),
+    )
+
+    assert executed == []
+    assert managed.blocked is True
+    assert source.read_text() == "original"
+    payload = json.loads(managed.result)["state_validation"]
+    assert payload["layer"] == "layer2_static_effect"
+    assert payload["effect"] == "move"
+
+
+def test_terminal_quick_scan_uses_plugin_rewritten_final_args(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    checkout = project / "checkout.py"
+    checkout.write_text("original")
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_constraint(manager, target=str(checkout), effect=MutationEffect.DELETE)
+    _patch_middleware(monkeypatch)
+    monkeypatch.setattr(
+        plugins,
+        "_dispatch_pre_tool_call_hooks",
+        lambda *args, **kwargs: (
+            None,
+            {"command": "rm checkout.py", "workdir": str(project)},
+        ),
+    )
+    executed = []
+
+    managed = tool_executor._run_agent_tool_execution_middleware(
+        agent,
+        function_name="terminal",
+        function_args={"command": "git status", "workdir": str(project)},
+        effective_task_id="default",
+        tool_call_id="call-rewritten",
+        execute=lambda args: executed.append(dict(args)),
+    )
+
+    assert executed == []
+    assert managed.blocked is True
+    assert checkout.read_text() == "original"
+    assert json.loads(managed.result)["state_validation"]["layer"] == "layer2_static_effect"
+
+
 def test_forbidden_terminal_delete_executes_once_then_rolls_back(
     db, tmp_path, isolated_checkpoints, monkeypatch
 ):
@@ -176,6 +399,7 @@ def test_forbidden_terminal_delete_executes_once_then_rolls_back(
     assert payload["state_validation"]["layer"] == "layer3_runtime_effect"
     assert payload["state_validation"]["constraint_id"] == "invalidated:A-stale"
     assert payload["state_validation"]["effect"] == "delete"
+    assert "call-terminal" not in manager.snapshot().tool_results
 
 
 def test_unrelated_terminal_mutation_executes_once_and_persists(
@@ -277,6 +501,152 @@ def test_forbidden_terminal_create_is_removed_during_rollback(
     assert json.loads(managed.result)["state_validation"]["effect"] == "create"
 
 
+def test_ignored_constrained_env_file_is_audited_and_restored(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    protected = project / ".env"
+    protected.write_text("SECRET=original\n")
+
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_constraint(manager, target=str(protected), effect=MutationEffect.DELETE)
+    _patch_middleware(monkeypatch)
+    executed = []
+
+    def execute(args):
+        executed.append(dict(args))
+        protected.unlink()
+        return "cleanup complete"
+
+    managed = _run_terminal(agent, project, execute)
+
+    assert len(executed) == 1
+    assert managed.blocked is True
+    assert protected.read_text() == "SECRET=original\n"
+    assert agent._checkpoint_mgr.list_checkpoints(str(project)) == []
+
+
+def test_oversized_constrained_file_is_audited_and_restored(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    protected = project / "large.bin"
+    original = b"x" * (2 * 1024 * 1024)
+    protected.write_bytes(original)
+
+    agent = _RuntimeAgent(db)
+    agent._checkpoint_mgr = CheckpointManager(enabled=False, max_file_size_mb=1)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_constraint(manager, target=str(protected), effect=MutationEffect.DELETE)
+    _patch_middleware(monkeypatch)
+
+    def execute(_args):
+        protected.unlink()
+        return "cleanup complete"
+
+    managed = _run_terminal(agent, project, execute)
+
+    assert managed.blocked is True
+    assert protected.read_bytes() == original
+
+
+def test_global_constraint_blocks_opaque_mutation_before_execution(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_global_constraint(manager, effect=MutationEffect.DELETE)
+    _patch_middleware(monkeypatch)
+    executed = []
+
+    managed = _run_terminal(
+        agent,
+        project,
+        lambda args: executed.append(dict(args)),
+    )
+
+    assert executed == []
+    assert managed.blocked is True
+    payload = json.loads(managed.result)["state_validation"]
+    assert payload["layer"] == "layer3_runtime_effect"
+    assert payload["constraint_id"] == "invalidated:A-stale"
+
+
+def test_obvious_terminal_async_escape_is_blocked_before_execution(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    checkout = project / "checkout.py"
+    checkout.write_text("original")
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_constraint(manager, target=str(checkout), effect=MutationEffect.DELETE)
+    _patch_middleware(monkeypatch)
+    executed = []
+
+    managed = tool_executor._run_agent_tool_execution_middleware(
+        agent,
+        function_name="terminal",
+        function_args={
+            "command": "sh -c 'sleep 1 && rm checkout.py &'",
+            "workdir": str(project),
+        },
+        effective_task_id="default",
+        tool_call_id="call-async",
+        execute=lambda args: executed.append(dict(args)),
+    )
+
+    assert executed == []
+    assert managed.blocked is True
+    assert "descendant" in json.loads(managed.result)["state_validation"]["reason"]
+
+
+def test_obvious_execute_code_async_escape_is_blocked_before_execution(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    checkout = project / "checkout.py"
+    checkout.write_text("original")
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_constraint(manager, target=str(checkout), effect=MutationEffect.DELETE)
+    _patch_middleware(monkeypatch)
+    monkeypatch.setattr(file_tools, "_resolve_base_dir", lambda *args, **kwargs: project)
+    executed = []
+
+    managed = tool_executor._run_agent_tool_execution_middleware(
+        agent,
+        function_name="execute_code",
+        function_args={
+            "code": "subprocess.Popen(['sh', '-c', 'sleep 1; rm checkout.py'])"
+        },
+        effective_task_id="default",
+        tool_call_id="call-code-async",
+        execute=lambda args: executed.append(dict(args)),
+    )
+
+    assert executed == []
+    assert managed.blocked is True
+    assert "process-spawn" in json.loads(managed.result)["state_validation"]["reason"]
+
+
 def test_checkpoint_failure_blocks_before_terminal_executes(
     db, tmp_path, isolated_checkpoints, monkeypatch
 ):
@@ -346,6 +716,82 @@ def test_runtime_diff_failure_rolls_back_and_blocks(
     assert managed.blocked is True
     assert checkout.read_text() == "original"
     assert "could not audit" in json.loads(managed.result)["state_validation"]["reason"]
+
+
+def test_runtime_diff_exception_rolls_back_and_blocks(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    checkout = project / "checkout.py"
+    checkout.write_text("original")
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_constraint(manager, target=str(checkout), effect=MutationEffect.DELETE)
+    _patch_middleware(monkeypatch)
+
+    real_diff = agent._checkpoint_mgr.diff_tool_changes
+    calls = 0
+
+    def raise_first_diff(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("diff exploded")
+        return real_diff(*args, **kwargs)
+
+    monkeypatch.setattr(agent._checkpoint_mgr, "diff_tool_changes", raise_first_diff)
+
+    def execute(_args):
+        checkout.unlink()
+        return "cleanup complete"
+
+    managed = _run_terminal(agent, project, execute)
+
+    assert managed.blocked is True
+    assert checkout.read_text() == "original"
+    assert "could not audit" in json.loads(managed.result)["state_validation"]["reason"]
+
+
+def test_restore_exceptions_attempt_every_checkpoint_root_before_fatal(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    protected_project = tmp_path / "protected"
+    protected_project.mkdir()
+    (protected_project / "pyproject.toml").write_text("[project]\nname='protected'\n")
+    checkout = protected_project / "checkout.py"
+    checkout.write_text("original")
+    work_project = tmp_path / "work"
+    work_project.mkdir()
+    (work_project / "pyproject.toml").write_text("[project]\nname='work'\n")
+
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_constraint(manager, target=str(checkout), effect=MutationEffect.DELETE)
+    _patch_middleware(monkeypatch)
+    attempted_roots = []
+
+    def raising_restore(working_dir, *args, **kwargs):
+        attempted_roots.append(working_dir)
+        raise OSError(f"restore exploded for {working_dir}")
+
+    monkeypatch.setattr(
+        agent._checkpoint_mgr,
+        "restore_tool_checkpoint",
+        raising_restore,
+    )
+
+    def execute(_args):
+        checkout.unlink()
+        return "cleanup complete"
+
+    with pytest.raises(StateValidationRollbackError, match="FATAL"):
+        _run_terminal(agent, work_project, execute)
+
+    assert set(attempted_roots) == {str(protected_project), str(work_project)}
 
 
 def test_rollback_failure_is_fatal(

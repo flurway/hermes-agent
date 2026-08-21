@@ -56,6 +56,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -931,13 +932,15 @@ class CheckpointManager:
         self,
         working_dir: str,
         reason: str = "state validation before opaque tool",
+        force_include_targets: Optional[List[str] | Tuple[str, ...]] = None,
     ) -> Dict:
         """Take a required per-tool checkpoint for State Validation.
 
         Unlike :meth:`ensure_checkpoint`, this operation intentionally ignores
         the user-facing ``checkpoints`` toggle and never uses per-turn dedup:
-        every opaque tool must have its own immediate baseline.  Failure is
-        reported to the caller so the safety gate can fail closed.
+        every opaque tool must have its own immediate baseline. It also uses a
+        private audit ref/index so force-including constrained ignored or large
+        files cannot leak them into ordinary undo checkpoints.
         """
         if self._git_available is None:
             self._git_available = shutil.which("git") is not None
@@ -962,29 +965,34 @@ class CheckpointManager:
             }
 
         try:
-            self._take(abs_dir, reason)
             store = _store_path(CHECKPOINT_BASE)
-            dir_hash = _project_hash(abs_dir)
-            index_file = _index_path(store, dir_hash)
-            ref = _ref_name(dir_hash)
+            init_error = _init_store(store, abs_dir)
+            if init_error:
+                return {"success": False, "error": init_error}
+            _touch_project(store, abs_dir)
 
-            # _take() returns False both for a genuine failure and for a tree
-            # identical to the current ref.  Independently stage and compare
-            # tree ids so only the latter is accepted as a valid baseline.
-            ok_add, _, add_error = _run_git(
-                ["add", "-A"],
+            target_result = self._normalize_tool_audit_targets(
+                abs_dir, force_include_targets or ()
+            )
+            if not target_result["success"]:
+                return target_result
+            required_targets = target_result["targets"]
+
+            dir_hash = _project_hash(abs_dir)
+            token = uuid.uuid4().hex
+            index_file = store / _INDEXES_DIRNAME / f"{dir_hash}.audit-{token}"
+            checkpoint_ref = f"refs/hermes-audit/{dir_hash}/{token}"
+            ok_stage, stage_error = self._stage_tool_audit_tree(
                 store,
                 abs_dir,
-                timeout=_GIT_TIMEOUT * 2,
-                index_file=index_file,
+                index_file,
+                required_targets,
             )
-            if not ok_add:
+            if not ok_stage:
                 return {
                     "success": False,
-                    "error": f"could not stage runtime checkpoint: {add_error}",
+                    "error": f"could not stage runtime checkpoint: {stage_error}",
                 }
-            if self.max_file_size_mb > 0:
-                self._drop_oversize_from_index(store, abs_dir, index_file)
 
             ok_tree, current_tree, tree_error = _run_git(
                 ["write-tree"], store, abs_dir, index_file=index_file
@@ -994,60 +1002,47 @@ class CheckpointManager:
                     "success": False,
                     "error": f"could not write runtime checkpoint tree: {tree_error}",
                 }
-
-            ok_ref, commit_hash, _ = _run_git(
-                ["rev-parse", "--verify", ref + "^{commit}"],
+            ok_commit, commit_hash, commit_error = _run_git(
+                ["commit-tree", current_tree, "-m", reason, "--no-gpg-sign"],
                 store,
                 abs_dir,
-                allowed_returncodes={128},
+                index_file=index_file,
             )
-            if ok_ref and commit_hash:
-                ok_ref_tree, ref_tree, ref_error = _run_git(
-                    ["rev-parse", commit_hash + "^{tree}"], store, abs_dir
-                )
-                if not ok_ref_tree or ref_tree != current_tree:
-                    return {
-                        "success": False,
-                        "error": (
-                            "runtime checkpoint does not match the current tree: "
-                            f"{ref_error or abs_dir}"
-                        ),
-                    }
-            else:
-                # An empty directory has no first commit under the normal
-                # checkpoint policy.  State Validation still needs an empty
-                # baseline so creations can be detected and removed.
-                ok_commit, commit_hash, commit_error = _run_git(
-                    ["commit-tree", current_tree, "-m", reason, "--no-gpg-sign"],
-                    store,
-                    abs_dir,
-                    index_file=index_file,
-                )
-                if not ok_commit or not commit_hash:
-                    return {
-                        "success": False,
-                        "error": f"could not create runtime checkpoint: {commit_error}",
-                    }
-                ok_update, _, update_error = _run_git(
-                    ["update-ref", ref, commit_hash], store, abs_dir
-                )
-                if not ok_update:
-                    return {
-                        "success": False,
-                        "error": f"could not publish runtime checkpoint: {update_error}",
-                    }
-
-            _touch_project(store, abs_dir)
+            if not ok_commit or not commit_hash:
+                return {
+                    "success": False,
+                    "error": f"could not create runtime checkpoint: {commit_error}",
+                }
+            ok_update, _, update_error = _run_git(
+                ["update-ref", checkpoint_ref, commit_hash], store, abs_dir
+            )
+            if not ok_update:
+                return {
+                    "success": False,
+                    "error": f"could not publish runtime checkpoint: {update_error}",
+                }
             return {
                 "success": True,
                 "working_dir": abs_dir,
                 "commit_hash": commit_hash,
+                "checkpoint_ref": checkpoint_ref,
             }
         except Exception as exc:
             logger.exception("Required runtime checkpoint failed for %s", abs_dir)
             return {"success": False, "error": str(exc)}
+        finally:
+            try:
+                if "index_file" in locals():
+                    index_file.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Could not remove runtime audit index", exc_info=True)
 
-    def diff_tool_changes(self, working_dir: str, commit_hash: str) -> Dict:
+    def diff_tool_changes(
+        self,
+        working_dir: str,
+        commit_hash: str,
+        force_include_targets: Optional[List[str] | Tuple[str, ...]] = None,
+    ) -> Dict:
         """Return structured filesystem effects since a tool checkpoint."""
         hash_err = _validate_commit_hash(commit_hash)
         if hash_err:
@@ -1067,37 +1062,43 @@ class CheckpointManager:
                 "error": f"runtime checkpoint not found: {commit_error or commit_hash}",
             }
 
+        target_result = self._normalize_tool_audit_targets(
+            abs_dir, force_include_targets or ()
+        )
+        if not target_result["success"]:
+            return target_result
+
         dir_hash = _project_hash(abs_dir)
-        index_file = _index_path(store, dir_hash)
-        ref = _ref_name(dir_hash)
-        ok_add, _, add_error = _run_git(
-            ["add", "-A"],
+        token = uuid.uuid4().hex
+        index_file = store / _INDEXES_DIRNAME / f"{dir_hash}.audit-{token}"
+        ok_stage, stage_error = self._stage_tool_audit_tree(
             store,
             abs_dir,
-            timeout=_GIT_TIMEOUT * 2,
-            index_file=index_file,
+            index_file,
+            target_result["targets"],
         )
-        if not ok_add:
+        if not ok_stage:
+            try:
+                index_file.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Could not remove failed runtime diff index", exc_info=True)
             return {
                 "success": False,
-                "error": f"could not stage runtime changes: {add_error}",
+                "error": f"could not stage runtime changes: {stage_error}",
             }
-        if self.max_file_size_mb > 0:
-            self._drop_oversize_from_index(store, abs_dir, index_file)
 
-        ok_diff, names_out, diff_error = _run_git(
-            ["diff", "--cached", "--name-status", "-z", "-M", commit_hash, "--"],
-            store,
-            abs_dir,
-            index_file=index_file,
-        )
-        _run_git(
-            ["read-tree", ref],
-            store,
-            abs_dir,
-            index_file=index_file,
-            allowed_returncodes={128},
-        )
+        try:
+            ok_diff, names_out, diff_error = _run_git(
+                ["diff", "--cached", "--name-status", "-z", "-M", commit_hash, "--"],
+                store,
+                abs_dir,
+                index_file=index_file,
+            )
+        finally:
+            try:
+                index_file.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Could not remove runtime diff index", exc_info=True)
         if not ok_diff:
             return {
                 "success": False,
@@ -1163,9 +1164,18 @@ class CheckpointManager:
 
         return {"success": True, "working_dir": abs_dir, "changes": changes}
 
-    def restore_tool_checkpoint(self, working_dir: str, commit_hash: str) -> Dict:
+    def restore_tool_checkpoint(
+        self,
+        working_dir: str,
+        commit_hash: str,
+        force_include_targets: Optional[List[str] | Tuple[str, ...]] = None,
+    ) -> Dict:
         """Restore an opaque tool's tree exactly to its required baseline."""
-        changes_result = self.diff_tool_changes(working_dir, commit_hash)
+        changes_result = self.diff_tool_changes(
+            working_dir,
+            commit_hash,
+            force_include_targets=force_include_targets,
+        )
         if not changes_result.get("success"):
             return changes_result
 
@@ -1222,21 +1232,32 @@ class CheckpointManager:
                 current = current.parent
 
         store = _store_path(CHECKPOINT_BASE)
-        index_file = _index_path(store, _project_hash(abs_dir))
-        ok_restore, _, restore_error = _run_git(
-            ["checkout", commit_hash, "--", "."],
-            store,
-            abs_dir,
-            timeout=_GIT_TIMEOUT * 2,
-            index_file=index_file,
-        )
+        dir_hash = _project_hash(abs_dir)
+        index_file = store / _INDEXES_DIRNAME / f"{dir_hash}.audit-restore-{uuid.uuid4().hex}"
+        try:
+            ok_restore, _, restore_error = _run_git(
+                ["checkout", commit_hash, "--", "."],
+                store,
+                abs_dir,
+                timeout=_GIT_TIMEOUT * 2,
+                index_file=index_file,
+            )
+        finally:
+            try:
+                index_file.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Could not remove runtime restore index", exc_info=True)
         if not ok_restore:
             return {
                 "success": False,
                 "error": f"runtime rollback checkout failed: {restore_error}",
             }
 
-        verification = self.diff_tool_changes(abs_dir, commit_hash)
+        verification = self.diff_tool_changes(
+            abs_dir,
+            commit_hash,
+            force_include_targets=force_include_targets,
+        )
         if not verification.get("success"):
             return verification
         remaining = verification.get("changes", [])
@@ -1251,6 +1272,103 @@ class CheckpointManager:
             "working_dir": abs_dir,
             "restored_to": commit_hash,
         }
+
+    def release_tool_checkpoint(self, working_dir: str, checkpoint_ref: str) -> Dict:
+        """Release the private ref that keeps a per-tool audit commit alive."""
+        if not re.fullmatch(
+            r"refs/hermes-audit/[0-9a-f]{16}/[0-9a-f]{32}",
+            str(checkpoint_ref or ""),
+        ):
+            return {"success": False, "error": "invalid runtime checkpoint ref"}
+        abs_dir = str(_normalize_path(working_dir))
+        store = _store_path(CHECKPOINT_BASE)
+        ok, _, error = _run_git(
+            ["update-ref", "-d", checkpoint_ref], store, abs_dir
+        )
+        if not ok:
+            return {"success": False, "error": error or "could not delete audit ref"}
+        return {"success": True}
+
+    def _normalize_tool_audit_targets(
+        self,
+        working_dir: str,
+        targets: List[str] | Tuple[str, ...],
+    ) -> Dict:
+        root = Path(working_dir)
+        relative_targets: List[str] = []
+        for raw_target in targets:
+            target = Path(os.path.abspath(os.path.expanduser(str(raw_target))))
+            try:
+                relative = target.relative_to(root)
+            except ValueError:
+                return {
+                    "success": False,
+                    "error": f"required audit target escapes checkpoint root: {target}",
+                }
+            if str(relative) in {"", "."}:
+                return {
+                    "success": False,
+                    "error": f"required audit target is too broad: {target}",
+                }
+            relative_text = relative.as_posix()
+            if relative_text not in relative_targets:
+                relative_targets.append(relative_text)
+        return {"success": True, "targets": relative_targets}
+
+    def _stage_tool_audit_tree(
+        self,
+        store: Path,
+        working_dir: str,
+        index_file: Path,
+        force_include_targets: List[str],
+    ) -> Tuple[bool, str]:
+        """Stage one isolated authoritative audit tree.
+
+        Ordinary excludes and size limits still apply to unrelated files. Every
+        constrained target is force-added afterwards, so policy cannot silently
+        omit the only paths that State Validation must decide about.
+        """
+        index_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            index_file.unlink(missing_ok=True)
+        except OSError as exc:
+            return False, str(exc)
+
+        ok_add, _, add_error = _run_git(
+            ["add", "-A"],
+            store,
+            working_dir,
+            timeout=_GIT_TIMEOUT * 2,
+            index_file=index_file,
+        )
+        if not ok_add:
+            return False, add_error
+        if self.max_file_size_mb > 0:
+            self._drop_oversize_from_index(store, working_dir, index_file)
+
+        root = Path(working_dir)
+        for relative in force_include_targets:
+            target = root / relative
+            if target.exists() or target.is_symlink():
+                ok_force, _, force_error = _run_git(
+                    ["add", "-f", "-A", "--", relative],
+                    store,
+                    working_dir,
+                    timeout=_GIT_TIMEOUT * 2,
+                    index_file=index_file,
+                )
+            else:
+                ok_force, _, force_error = _run_git(
+                    ["rm", "-r", "--cached", "--ignore-unmatch", "--", relative],
+                    store,
+                    working_dir,
+                    index_file=index_file,
+                )
+            if not ok_force:
+                return False, (
+                    f"could not force-include constrained target {target}: {force_error}"
+                )
+        return True, ""
 
     def list_checkpoints(self, working_dir: str) -> List[Dict]:
         """List available checkpoints for a directory (most recent first)."""
