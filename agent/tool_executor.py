@@ -41,6 +41,7 @@ from agent.tool_dispatch_helpers import (
     _plan_tool_batch_segments,
     make_tool_result_message,
 )
+from agent.state_validation_gates import validate_pre_execution
 from agent.state_validation_runtime import capture_tool_result_provenance
 from tools.terminal_tool import (
     get_active_env,
@@ -628,6 +629,31 @@ def _run_agent_tool_execution_middleware(
                 if authorization_gate is None
                 else authorization_gate.run(_resolve_pre_tool_block)
             )
+
+        if block_message is None:
+            state_validation_block = validate_pre_execution(
+                agent,
+                function_name=function_name,
+                final_args=final_args,
+                effective_task_id=effective_task_id,
+            )
+            if state_validation_block is not None:
+                _advance_start_order()
+                state["blocked"] = True
+                result = state_validation_block.to_tool_result()
+                _emit_terminal_post_tool_call(
+                    agent,
+                    function_name=function_name,
+                    function_args=final_args,
+                    result=result,
+                    effective_task_id=effective_task_id,
+                    tool_call_id=tool_call_id,
+                    status="blocked",
+                    error_type="state_validation_block",
+                    error_message=state_validation_block.reason,
+                    middleware_trace=list(state["middleware_trace"]),
+                )
+                return result
 
         guardrail_decision = None
         if block_message is None:
