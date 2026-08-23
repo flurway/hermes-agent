@@ -1,5 +1,7 @@
 """First-phase State Validation tests: durable authoritative task state."""
 
+import hashlib
+
 import pytest
 
 from hermes_state import SessionDB
@@ -152,6 +154,24 @@ def test_fake_evidence_excerpt_is_rejected(manager):
     assert "E-fake" not in manager.snapshot().evidence
 
 
+def test_missing_tool_result_provenance_rejects_evidence_transaction(manager):
+    before = manager.snapshot()
+
+    with pytest.raises(EvidenceProvenanceError, match="unknown source_tool_call_id"):
+        manager.record_verified_evidence(
+            Evidence(
+                id="E-missing-source",
+                tool_name="terminal",
+                fact="checkout.py existed before the current task",
+                source_tool_call_id="call-that-never-ran",
+                source_excerpt="checkout.py existed before the current task",
+            )
+        )
+
+    assert manager.snapshot() == before
+    assert manager.state_version == before.state_version
+
+
 def test_state_version_compare_and_swap_rejects_stale_manager(db):
     first = TaskStateManager(db, "state-validation")
     second = TaskStateManager(db, "state-validation")
@@ -164,3 +184,64 @@ def test_state_version_compare_and_swap_rejects_stale_manager(db):
     second.ensure_action("B1", "Fresh writer")
     assert second.state_version == 2
     assert set(second.snapshot().actions) == {"A1", "B1"}
+
+
+@pytest.mark.parametrize("spill_state", ["missing", "hash_mismatch"])
+def test_unverifiable_spilled_provenance_fails_closed(
+    manager,
+    tmp_path,
+    spill_state,
+):
+    """Failure matrix: unavailable spilled raw bytes never admit Evidence."""
+    original = "checkout.py existed before the current task"
+    spilled = tmp_path / "call-spilled.state-validation.raw.txt"
+    if spill_state == "hash_mismatch":
+        # Keep the quoted excerpt present so a future spillover reader that
+        # checks only substring provenance (but skips the hash) would fail
+        # this regression by incorrectly accepting the Evidence.
+        spilled.write_text(f"{original}\ntampered suffix")
+
+    manager.record_tool_result_provenance(
+        tool_call_id="call-spilled",
+        tool_name="terminal",
+        canonical_result=None,
+        persistent_result_ref=str(spilled),
+        result_hash=hashlib.sha256(original.encode("utf-8")).hexdigest(),
+    )
+    before = manager.snapshot()
+
+    with pytest.raises(EvidenceProvenanceError, match="unavailable"):
+        manager.record_verified_evidence(
+            Evidence(
+                id="E-spilled",
+                tool_name="terminal",
+                fact=original,
+                source_tool_call_id="call-spilled",
+                source_excerpt=original,
+            )
+        )
+
+    assert manager.snapshot() == before
+    assert "E-spilled" not in manager.snapshot().evidence
+
+
+def test_write_through_failure_does_not_advance_memory_or_durable_state(
+    db,
+    manager,
+    monkeypatch,
+):
+    """Failure matrix: candidate state commits only after SQLite succeeds."""
+    manager.ensure_action("A1", "Existing durable action")
+    before_memory = manager.snapshot()
+    before_durable = TaskStateManager(db, "state-validation").snapshot()
+
+    def fail_save(*_args, **_kwargs):
+        raise OSError("simulated SQLite write failure")
+
+    monkeypatch.setattr(manager._store, "save_task_state", fail_save)
+    with pytest.raises(OSError, match="simulated SQLite write failure"):
+        manager.ensure_action("B1", "Must not become memory-only state")
+
+    assert manager.snapshot() == before_memory
+    assert TaskStateManager(db, "state-validation").snapshot() == before_durable
+    assert "B1" not in manager.snapshot().actions

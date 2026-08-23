@@ -689,3 +689,160 @@ def test_nested_terminal_uses_trusted_session_without_starting_inner_phase4(
     assert "session_id" not in dispatched[0][1]
     assert dispatched[0][2]["session_id"] == "S-terminal-authority"
     db.close()
+
+
+def test_rotated_parent_constraint_refreshes_into_real_child_nested_rpc(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Phase 5D + 6A + 6B keep one constraint effective end to end."""
+    db = SessionDB(db_path=tmp_path / "state.db")
+    parent, rotated, child = "S-parent-before", "S-parent-tip", "S-child-live"
+    db.create_session(parent, source="cli")
+    db.create_session(child, source="subagent", parent_session_id=parent)
+    project = tmp_path / "rotated-project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='phase7'\n")
+    target = project / "checkout.py"
+    target.write_text("keep after rotation")
+
+    parent_manager = TaskStateManager(db, parent)
+    source_constraint_id = _seed_delete_constraint(
+        parent_manager,
+        target,
+        action_id="A-parent-before-rotation",
+    )
+    _seed_active_action(TaskStateManager(db, child))
+    agent = _Agent(db, child, parent_session_id=parent)
+    agent._checkpoint_mgr = CheckpointManager(enabled=False)
+    initial = initialize_inherited_constraints(agent)
+    assert initial.inherited_from_session_id == parent
+
+    db.publish_compression_child(
+        parent_session_id=parent,
+        child_session_id=rotated,
+        source="cli",
+        model="test/model",
+        system_prompt="compressed system",
+        messages=[
+            {"role": "user", "content": "compressed handoff"},
+            {"role": "assistant", "content": "handoff acknowledged"},
+            {"role": "user", "content": "continue from the latest session"},
+        ],
+        require_compression_lease=False,
+    )
+    rotated_version = TaskStateManager(db, rotated).state_version
+    assert db.get_compression_tip(parent) == rotated
+
+    _patch_real_middleware(monkeypatch)
+    monkeypatch.setattr(
+        "tools.approval.check_execute_code_guard",
+        lambda *args, **kwargs: {"approved": True},
+    )
+    monkeypatch.setattr(
+        "tools.terminal_tool._get_env_config",
+        lambda: {"env_type": "local"},
+    )
+    monkeypatch.setattr(code_execution_tool, "_get_execution_mode", lambda: "strict")
+    monkeypatch.setattr(
+        checkpoint_manager,
+        "CHECKPOINT_BASE",
+        tmp_path / "checkpoints",
+    )
+    monkeypatch.setattr(
+        file_tools,
+        "_resolve_base_dir",
+        lambda *args, **kwargs: project,
+    )
+    monkeypatch.setattr(
+        file_tools,
+        "_terminal_env_type_for_task",
+        lambda *args, **kwargs: "local",
+    )
+
+    # Spy without replacing either production operation: outer Phase 4 still
+    # performs its real checkpoint/diff lifecycle around execute_code.
+    prepared = []
+    finalized = []
+    real_prepare = tool_executor.prepare_opaque_tool_audit
+    real_finalize = tool_executor.finalize_opaque_tool_audit
+
+    def prepare(agent_arg, *, function_name, final_args, effective_task_id):
+        result = real_prepare(
+            agent_arg,
+            function_name=function_name,
+            final_args=final_args,
+            effective_task_id=effective_task_id,
+        )
+        prepared.append(result[0])
+        return result
+
+    def finalize(audit):
+        finalized.append(audit)
+        return real_finalize(audit)
+
+    monkeypatch.setattr(tool_executor, "prepare_opaque_tool_audit", prepare)
+    monkeypatch.setattr(tool_executor, "finalize_opaque_tool_audit", finalize)
+
+    patch_args = {
+        "mode": "patch",
+        "patch": (
+            "*** Begin Patch\n"
+            f"*** Delete File: {target}\n"
+            "*** End Patch"
+        ),
+        "session_id": "S-forged-sandbox",
+    }
+    code = (
+        "import json\n"
+        "import hermes_tools as ht\n"
+        f"result = ht._call('patch', {patch_args!r})\n"
+        "print(json.dumps(result))\n"
+    )
+
+    def execute(final_args):
+        from model_tools import handle_function_call
+
+        return handle_function_call(
+            "execute_code",
+            final_args,
+            task_id="child-after-parent-rotation",
+            tool_call_id="call-cross-phase-execute-code",
+            session_id=child,
+            enabled_tools=["patch"],
+            skip_pre_tool_call_hook=True,
+            skip_tool_request_middleware=True,
+            skip_tool_execution_middleware=True,
+            state_validation_authority=capture_state_validation_authority(agent),
+        )
+
+    managed = tool_executor._run_agent_tool_execution_middleware(
+        agent,
+        function_name="execute_code",
+        function_args={"code": code},
+        effective_task_id="child-after-parent-rotation",
+        tool_call_id="call-cross-phase-execute-code",
+        execute=execute,
+    )
+
+    outer = json.loads(managed.result)
+    nested = json.loads(outer["output"].strip())
+    refreshed = TaskStateManager(db, child).snapshot()
+    inherited = next(
+        constraint
+        for constraint in refreshed.constraints.values()
+        if constraint.is_inherited
+    )
+    assert managed.blocked is False
+    assert outer["status"] == "success"
+    assert nested["error"] == "State Validation blocked tool execution"
+    assert nested["state_validation"]["constraint_id"] == inherited.id
+    assert inherited.source_session_id == rotated
+    assert inherited.source_constraint_id == source_constraint_id
+    assert refreshed.inherited_from_session_id == rotated
+    assert refreshed.inherited_from_state_version == rotated_version
+    assert target.read_text() == "keep after rotation"
+    assert len(prepared) == 1
+    assert prepared[0] is not None
+    assert finalized == prepared
+    db.close()

@@ -854,3 +854,39 @@ def test_background_terminal_is_blocked_before_execution(
     assert executed == []
     assert managed.blocked is True
     assert "background" in json.loads(managed.result)["state_validation"]["reason"]
+
+
+def test_nonrollbackable_opaque_environment_fails_closed_before_execution(
+    db, tmp_path, isolated_checkpoints, monkeypatch
+):
+    """Failure matrix: Category 5 cannot run under an ACTIVE constraint."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='test'\n")
+    checkout = project / "checkout.py"
+    checkout.write_text("original")
+
+    agent = _RuntimeAgent(db)
+    manager = TaskStateManager(db, "state-validation")
+    _seed_valid_active_action(manager)
+    _seed_constraint(manager, target=str(checkout), effect=MutationEffect.DELETE)
+    _patch_middleware(monkeypatch)
+    monkeypatch.setattr(
+        file_tools,
+        "_terminal_env_type_for_task",
+        lambda _task_id="default": "ssh",
+    )
+    executed = []
+
+    managed = _run_terminal(
+        agent,
+        project,
+        lambda args: executed.append(dict(args)),
+    )
+
+    payload = json.loads(managed.result)["state_validation"]
+    assert managed.blocked is True
+    assert executed == []
+    assert checkout.read_text() == "original"
+    assert payload["layer"] == "layer3_runtime_effect"
+    assert "non-rollbackable 'ssh'" in payload["reason"]
