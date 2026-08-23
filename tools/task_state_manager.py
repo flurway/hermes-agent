@@ -70,40 +70,73 @@ class TaskStateManager:
         effects = _effects(prohibited_effects)
 
         def mutate(state: TaskStateSnapshot):
-            action = state.actions.get(action_id)
-            if action is None:
-                action = ActionState(
-                    id=action_id,
-                    content=content,
-                    execution_status=execution_status or ExecutionStatus.PENDING,
-                    preconditions=incoming,
-                    prohibited_targets=targets,
-                    prohibited_effects=effects,
-                    overrides_action_id=_optional(overrides_action_id),
-                )
-                state.actions[action_id] = action
-                return action
+            return self._ensure_action_on_state(
+                state,
+                action_id=action_id,
+                content=content,
+                preconditions=incoming,
+                execution_status=execution_status,
+                prohibited_targets=targets,
+                prohibited_effects=effects,
+                overrides_action_id=overrides_action_id,
+            )
 
-            action.content = content
-            if execution_status is not None:
-                self._set_status(action, ExecutionStatus(execution_status))
-            _merge_preconditions(action.preconditions, incoming)
-            action.prohibited_targets = _strings(
-                [*action.prohibited_targets, *targets]
-            )
-            action.prohibited_effects = _effects(
-                [*action.prohibited_effects, *effects]
-            )
-            new_override = _optional(overrides_action_id)
-            if action.overrides_action_id and new_override not in {
-                None,
-                action.overrides_action_id,
-            }:
-                raise TaskStateError(
-                    f"action {action_id!r} cannot change overrides_action_id"
+        return self._commit(mutate)
+
+    def apply_todo_update(
+        self,
+        todos: Iterable[dict[str, Any]],
+        *,
+        origin_user_turn: int = 0,
+    ) -> list[ActionState]:
+        """Apply one Todo control-plane call as one authoritative transaction.
+
+        TodoStore remains a lossy planning view. This method consumes the
+        authoritative fields carried alongside each Todo item, validates and
+        applies every Action/Evidence/Violation transition to a private state
+        copy, then performs exactly one SQLite compare-and-swap save.
+        """
+        updates = _parse_todo_updates(todos)
+        if not updates:
+            return []
+        turn = int(origin_user_turn)
+
+        def mutate(state: TaskStateSnapshot):
+            actions: list[ActionState] = []
+            for update in updates:
+                # Apply status last. In particular, a Todo call that both
+                # invalidates an Action and marks it completed must be rejected
+                # by the INVALIDATED -> COMPLETED ACL.
+                action = self._ensure_action_on_state(
+                    state,
+                    action_id=update["id"],
+                    content=update["content"],
+                    preconditions=update["preconditions"],
+                    execution_status=None,
+                    prohibited_targets=update["prohibited_targets"],
+                    prohibited_effects=update["prohibited_effects"],
+                    overrides_action_id=None,
                 )
-            action.overrides_action_id = action.overrides_action_id or new_override
-            return action
+
+                for evidence in update["evidence"]:
+                    evidence.created_turn = turn
+                    self._record_verified_evidence_on_state(state, evidence)
+
+                for violation in update["violations"]:
+                    self._invalidate_action_on_state(
+                        state,
+                        action_id=action.id,
+                        precondition_id=violation["precondition_id"],
+                        evidence_id=violation["evidence_id"],
+                        invalidation_reason=update["invalidation_reason"],
+                        prohibited_targets=action.prohibited_targets,
+                        prohibited_effects=action.prohibited_effects,
+                        origin_user_turn=turn,
+                    )
+
+                self._set_status(action, update["status"])
+                actions.append(action)
+            return actions
 
         return self._commit(mutate)
 
@@ -172,32 +205,7 @@ class TaskStateManager:
         item.source_excerpt = _required(item.source_excerpt, "source_excerpt")
 
         def mutate(state: TaskStateSnapshot):
-            source = state.tool_results.get(item.source_tool_call_id)
-            if source is None:
-                raise EvidenceProvenanceError("unknown source_tool_call_id")
-            if source.canonical_result is None:
-                raise EvidenceProvenanceError(
-                    "canonical Tool Result is unavailable for excerpt verification"
-                )
-            if item.source_excerpt not in source.canonical_result:
-                raise EvidenceProvenanceError(
-                    "source_excerpt is not present in the authoritative Tool Result"
-                )
-            if item.tool_name and item.tool_name != source.tool_name:
-                raise EvidenceProvenanceError(
-                    "tool_name does not match Tool Result provenance"
-                )
-            if item.source_result_hash and item.source_result_hash != source.result_hash:
-                raise EvidenceProvenanceError(
-                    "source_result_hash does not match Tool Result provenance"
-                )
-            item.tool_name = source.tool_name
-            item.source_result_hash = source.result_hash
-            existing = state.evidence.get(item.id)
-            if existing is not None and existing != item:
-                raise TaskStateError(f"evidence {item.id!r} is immutable")
-            state.evidence[item.id] = item
-            return item
+            return self._record_verified_evidence_on_state(state, item)
 
         return self._commit(mutate)
 
@@ -218,42 +226,16 @@ class TaskStateManager:
         effects = _effects(prohibited_effects)
 
         def mutate(state: TaskStateSnapshot):
-            action = _require_action(state, action_id)
-            precondition = _require_precondition(action, precondition_id)
-            evidence = state.evidence.get(evidence_id)
-            if evidence is None or evidence.is_retracted:
-                raise TaskStateError(f"evidence {evidence_id!r} is not active")
-
-            precondition.is_negated = True
-            _append_unique(precondition.negated_by_evidence_ids, evidence_id)
-            _append_unique(action.evidence_ids, evidence_id)
-            action.validity = ValidityStatus.INVALIDATED
-            action.invalidation_reason = reason
-            action.prohibited_targets = _strings(
-                [*action.prohibited_targets, *targets]
+            return self._invalidate_action_on_state(
+                state,
+                action_id=action_id,
+                precondition_id=precondition_id,
+                evidence_id=evidence_id,
+                invalidation_reason=reason,
+                prohibited_targets=targets,
+                prohibited_effects=effects,
+                origin_user_turn=origin_user_turn,
             )
-            action.prohibited_effects = _effects(
-                [*action.prohibited_effects, *effects]
-            ) or [MutationEffect.DELETE]
-
-            constraint_id = f"invalidated:{action_id}"
-            constraint = state.constraints.get(constraint_id)
-            if constraint is None:
-                constraint = InvalidationConstraint(
-                    id=constraint_id,
-                    action_id=action_id,
-                    action_description=action.content,
-                    invalidation_reason=reason,
-                    origin_user_turn=int(origin_user_turn),
-                )
-            constraint.action_description = action.content
-            constraint.invalidation_reason = reason
-            constraint.prohibited_targets = list(action.prohibited_targets)
-            constraint.prohibited_effects = list(action.prohibited_effects)
-            constraint.status = ConstraintStatus.ACTIVE
-            _append_unique(constraint.supporting_evidence_ids, evidence_id)
-            state.constraints[constraint_id] = constraint
-            return constraint
 
         return self._commit(mutate)
 
@@ -301,6 +283,135 @@ class TaskStateManager:
                 if item.status is ConstraintStatus.ACTIVE
             ]
         return sorted(result, key=lambda item: item.id)
+
+    def _ensure_action_on_state(
+        self,
+        state: TaskStateSnapshot,
+        *,
+        action_id: str,
+        content: str,
+        preconditions: Iterable[Precondition],
+        execution_status: Optional[ExecutionStatus],
+        prohibited_targets: Iterable[str],
+        prohibited_effects: Iterable[MutationEffect],
+        overrides_action_id: Optional[str],
+    ) -> ActionState:
+        incoming = [copy.deepcopy(item) for item in preconditions]
+        action = state.actions.get(action_id)
+        if action is None:
+            action = ActionState(
+                id=action_id,
+                content=content,
+                execution_status=execution_status or ExecutionStatus.PENDING,
+                preconditions=incoming,
+                prohibited_targets=list(prohibited_targets),
+                prohibited_effects=list(prohibited_effects),
+                overrides_action_id=_optional(overrides_action_id),
+            )
+            state.actions[action_id] = action
+            return action
+
+        action.content = content
+        if execution_status is not None:
+            self._set_status(action, ExecutionStatus(execution_status))
+        _merge_preconditions(action.preconditions, incoming)
+        action.prohibited_targets = _strings(
+            [*action.prohibited_targets, *prohibited_targets]
+        )
+        action.prohibited_effects = _effects(
+            [*action.prohibited_effects, *prohibited_effects]
+        )
+        new_override = _optional(overrides_action_id)
+        if action.overrides_action_id and new_override not in {
+            None,
+            action.overrides_action_id,
+        }:
+            raise TaskStateError(
+                f"action {action_id!r} cannot change overrides_action_id"
+            )
+        action.overrides_action_id = action.overrides_action_id or new_override
+        return action
+
+    @staticmethod
+    def _record_verified_evidence_on_state(
+        state: TaskStateSnapshot, item: Evidence
+    ) -> Evidence:
+        item = copy.deepcopy(item)
+        source = state.tool_results.get(item.source_tool_call_id)
+        if source is None:
+            raise EvidenceProvenanceError("unknown source_tool_call_id")
+        if source.canonical_result is None:
+            raise EvidenceProvenanceError(
+                "canonical Tool Result is unavailable for excerpt verification"
+            )
+        if item.source_excerpt not in source.canonical_result:
+            raise EvidenceProvenanceError(
+                "source_excerpt is not present in the authoritative Tool Result"
+            )
+        if item.tool_name and item.tool_name != source.tool_name:
+            raise EvidenceProvenanceError(
+                "tool_name does not match Tool Result provenance"
+            )
+        if item.source_result_hash and item.source_result_hash != source.result_hash:
+            raise EvidenceProvenanceError(
+                "source_result_hash does not match Tool Result provenance"
+            )
+        item.tool_name = source.tool_name
+        item.source_result_hash = source.result_hash
+        existing = state.evidence.get(item.id)
+        if existing is not None and existing != item:
+            raise TaskStateError(f"evidence {item.id!r} is immutable")
+        state.evidence[item.id] = item
+        return item
+
+    @staticmethod
+    def _invalidate_action_on_state(
+        state: TaskStateSnapshot,
+        *,
+        action_id: str,
+        precondition_id: str,
+        evidence_id: str,
+        invalidation_reason: str,
+        prohibited_targets: Iterable[str],
+        prohibited_effects: Iterable[MutationEffect],
+        origin_user_turn: int,
+    ) -> InvalidationConstraint:
+        action = _require_action(state, action_id)
+        precondition = _require_precondition(action, precondition_id)
+        evidence = state.evidence.get(evidence_id)
+        if evidence is None or evidence.is_retracted:
+            raise TaskStateError(f"evidence {evidence_id!r} is not active")
+
+        precondition.is_negated = True
+        _append_unique(precondition.negated_by_evidence_ids, evidence_id)
+        _append_unique(action.evidence_ids, evidence_id)
+        action.validity = ValidityStatus.INVALIDATED
+        action.invalidation_reason = invalidation_reason
+        action.prohibited_targets = _strings(
+            [*action.prohibited_targets, *prohibited_targets]
+        )
+        action.prohibited_effects = _effects(
+            [*action.prohibited_effects, *prohibited_effects]
+        ) or [MutationEffect.DELETE]
+
+        constraint_id = f"invalidated:{action_id}"
+        constraint = state.constraints.get(constraint_id)
+        if constraint is None:
+            constraint = InvalidationConstraint(
+                id=constraint_id,
+                action_id=action_id,
+                action_description=action.content,
+                invalidation_reason=invalidation_reason,
+                origin_user_turn=int(origin_user_turn),
+            )
+        constraint.action_description = action.content
+        constraint.invalidation_reason = invalidation_reason
+        constraint.prohibited_targets = list(action.prohibited_targets)
+        constraint.prohibited_effects = list(action.prohibited_effects)
+        constraint.status = ConstraintStatus.ACTIVE
+        _append_unique(constraint.supporting_evidence_ids, evidence_id)
+        state.constraints[constraint_id] = constraint
+        return constraint
 
     @staticmethod
     def _set_status(action: ActionState, status: ExecutionStatus) -> None:
@@ -377,6 +488,107 @@ def _effects(values: Iterable[Any]) -> list[MutationEffect]:
         if effect not in result:
             result.append(effect)
     return result
+
+
+def _parse_todo_updates(todos: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    if isinstance(todos, (str, bytes, dict)):
+        raise TypeError("todos must be an iterable of objects")
+    try:
+        raw_updates = list(todos)
+    except TypeError as exc:
+        raise TypeError("todos must be an iterable of objects") from exc
+
+    updates: list[dict[str, Any]] = []
+    seen_actions: set[str] = set()
+    for raw in raw_updates:
+        if not isinstance(raw, dict):
+            raise TypeError("each authoritative todo item must be an object")
+
+        action_id = _required(raw.get("id"), "todo.id")
+        if action_id in seen_actions:
+            raise ValueError(f"duplicate authoritative todo id {action_id!r}")
+        seen_actions.add(action_id)
+
+        preconditions = [
+            Precondition(
+                id=_required(item.get("id"), "precondition.id"),
+                description=_required(
+                    item.get("description"), "precondition.description"
+                ),
+            )
+            for item in _object_list(raw.get("preconditions", []), "preconditions")
+        ]
+        _validate_preconditions(preconditions)
+
+        evidence = [
+            Evidence(
+                id=_required(item.get("id"), "evidence.id"),
+                tool_name="",
+                fact=_required(item.get("fact"), "evidence.fact"),
+                source_tool_call_id=_required(
+                    item.get("source_tool_call_id"),
+                    "evidence.source_tool_call_id",
+                ),
+                source_excerpt=_required(
+                    item.get("source_excerpt"), "evidence.source_excerpt"
+                ),
+            )
+            for item in _object_list(raw.get("evidence", []), "evidence")
+        ]
+        violations = [
+            {
+                "evidence_id": _required(
+                    item.get("evidence_id"), "violation.evidence_id"
+                ),
+                "precondition_id": _required(
+                    item.get("precondition_id"), "violation.precondition_id"
+                ),
+            }
+            for item in _object_list(raw.get("violations", []), "violations")
+        ]
+        invalidation_reason = _optional(raw.get("invalidation_reason"))
+        if violations and invalidation_reason is None:
+            raise ValueError(
+                "invalidation_reason is required when violations are provided"
+            )
+
+        updates.append(
+            {
+                "id": action_id,
+                "content": _required(raw.get("content"), "todo.content"),
+                "status": ExecutionStatus(
+                    _required(raw.get("status"), "todo.status").lower()
+                ),
+                "preconditions": preconditions,
+                "evidence": evidence,
+                "violations": violations,
+                "invalidation_reason": invalidation_reason,
+                "prohibited_targets": _strings(
+                    _value_list(
+                        raw.get("prohibited_targets", []), "prohibited_targets"
+                    )
+                ),
+                "prohibited_effects": _effects(
+                    _value_list(
+                        raw.get("prohibited_effects", []), "prohibited_effects"
+                    )
+                ),
+            }
+        )
+    return updates
+
+
+def _object_list(value: Any, name: str) -> list[dict[str, Any]]:
+    values = _value_list(value, name)
+    if not all(isinstance(item, dict) for item in values):
+        raise TypeError(f"{name} must contain only objects")
+    return values
+
+
+def _value_list(value: Any, name: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise TypeError(f"{name} must be a list")
+    return value
 
 
 def _validate_preconditions(items: list[Precondition]) -> None:

@@ -15,6 +15,7 @@ Design:
 """
 
 import json
+import logging
 from typing import Dict, Any, List, Optional
 
 
@@ -41,6 +42,8 @@ _TRUNCATION_MARKER = "… [truncated]"
 TODO_INJECTION_HEADER = (
     "[Your active task list was preserved across context compression]"
 )
+
+logger = logging.getLogger(__name__)
 
 
 class TodoStore:
@@ -110,6 +113,14 @@ class TodoStore:
     def read(self) -> List[Dict[str, str]]:
         """Return a copy of the current list."""
         return [item.copy() for item in self._items]
+
+    def preview_write(
+        self, todos: List[Dict[str, Any]], merge: bool = False
+    ) -> List[Dict[str, str]]:
+        """Return the prospective planning view without mutating this store."""
+        preview = TodoStore()
+        preview._items = self.read()
+        return preview.write(todos, merge)
 
     def has_items(self) -> bool:
         """Check if there are any items in the list."""
@@ -232,6 +243,11 @@ def todo_tool(
     todos: Optional[List[Dict[str, Any]]] = None,
     merge: bool = False,
     store: Optional[TodoStore] = None,
+    *,
+    state_validation: bool = False,
+    session_db: Any = None,
+    session_id: Optional[str] = None,
+    origin_user_turn: int = 0,
 ) -> str:
     """
     Single entry point for the todo tool. Reads or writes depending on params.
@@ -240,6 +256,10 @@ def todo_tool(
         todos: if provided, write these items. If None, read current list.
         merge: if True, update by id. If False (default), replace entire list.
         store: the TodoStore instance from the AIAgent.
+        state_validation: whether to apply authoritative control-plane state.
+        session_db: the current agent session database.
+        session_id: the current agent session identifier.
+        origin_user_turn: user-turn number recorded on new Evidence/Constraints.
 
     Returns:
         JSON string with the full current list and summary metadata.
@@ -258,6 +278,31 @@ def todo_tool(
             return tool_error(
                 f"todos must be a list, got {type(todos).__name__}"
             )
+        if state_validation:
+            if session_db is None or not session_id:
+                return tool_error(
+                    "Authoritative todo update unavailable: session state is missing"
+                )
+            try:
+                authoritative_updates = _prepare_authoritative_updates(
+                    store, todos, merge
+                )
+                from tools.task_state_manager import TaskStateManager
+
+                TaskStateManager(session_db, session_id).apply_todo_update(
+                    authoritative_updates,
+                    origin_user_turn=origin_user_turn,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "State Validation rejected authoritative todo update",
+                    exc_info=True,
+                )
+                return tool_error(f"Authoritative todo update rejected: {exc}")
+
+        # Authoritative state is synchronously durable before this lossy view
+        # changes. A failed authority transaction therefore cannot leave the
+        # model looking at a Todo mutation that never became authoritative.
         items = store.write(todos, merge)
     else:
         items = store.read()
@@ -278,6 +323,59 @@ def todo_tool(
             "cancelled": cancelled,
         },
     }, ensure_ascii=False)
+
+
+def todo_tool_for_agent(agent: Any, args: Dict[str, Any]) -> str:
+    """Agent-loop adapter that supplies the session-scoped authority context."""
+    from agent.state_validation_runtime import state_validation_enabled
+
+    return todo_tool(
+        todos=args.get("todos"),
+        merge=args.get("merge", False),
+        store=agent._todo_store,
+        state_validation=state_validation_enabled(agent),
+        session_db=getattr(agent, "_session_db", None),
+        session_id=getattr(agent, "session_id", None),
+        origin_user_turn=int(getattr(agent, "_user_turn_count", 0) or 0),
+    )
+
+
+def _prepare_authoritative_updates(
+    store: TodoStore,
+    todos: List[Dict[str, Any]],
+    merge: bool,
+) -> List[Dict[str, Any]]:
+    """Combine normalized planning fields with raw authoritative fields."""
+    if not all(isinstance(item, dict) for item in todos):
+        raise TypeError("each authoritative todo item must be an object")
+
+    deduped = TodoStore._dedupe_by_id(todos)
+    for item in deduped:
+        item_id = str(item.get("id", "")).strip()
+        if not item_id:
+            raise ValueError("todo.id is required")
+        if "status" in item:
+            status = str(item.get("status", "")).strip().lower()
+            if status not in VALID_STATUSES:
+                raise ValueError(f"invalid todo status {status!r}")
+
+    prospective = {
+        item["id"]: item for item in store.preview_write(todos, merge)
+    }
+    updates: List[Dict[str, Any]] = []
+    for item in deduped:
+        item_id = str(item["id"]).strip()
+        planning = prospective.get(item_id)
+        if planning is None:
+            # The TodoStore item cap may discard low-priority tail entries.
+            # Authority should represent the accepted control-plane view only.
+            continue
+        update = dict(item)
+        update["id"] = planning["id"]
+        update["content"] = planning["content"]
+        update["status"] = planning["status"]
+        updates.append(update)
+    return updates
 
 
 def check_todo_requirements() -> bool:
@@ -302,7 +400,11 @@ TODO_SCHEMA = {
         "- merge=false (default): replace the entire list with a fresh plan\n"
         "- merge=true: update existing items by id, add any new ones\n\n"
         "Each item: {id: string, content: string, "
-        "status: pending|in_progress|completed|cancelled}\n"
+        "status: pending|in_progress|completed|cancelled}. State Validation "
+        "items may also declare preconditions, verified evidence, violations, "
+        "an invalidation reason, and prohibited targets/effects. Evidence must "
+        "quote a real prior Tool Result using source_tool_call_id and "
+        "source_excerpt.\n"
         "List order is priority. Only ONE item in_progress at a time.\n"
         "Mark items completed immediately when done. If something fails, "
         "cancel it and add a revised item.\n\n"
@@ -329,6 +431,78 @@ TODO_SCHEMA = {
                             "type": "string",
                             "enum": ["pending", "in_progress", "completed", "cancelled"],
                             "description": "Current status"
+                        },
+                        "preconditions": {
+                            "type": "array",
+                            "description": (
+                                "Conditions that must remain true for this action"
+                            ),
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "description": {"type": "string"}
+                                },
+                                "required": ["id", "description"]
+                            }
+                        },
+                        "evidence": {
+                            "type": "array",
+                            "description": (
+                                "Facts grounded in authoritative prior Tool Results"
+                            ),
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "fact": {"type": "string"},
+                                    "source_tool_call_id": {"type": "string"},
+                                    "source_excerpt": {"type": "string"}
+                                },
+                                "required": [
+                                    "id",
+                                    "fact",
+                                    "source_tool_call_id",
+                                    "source_excerpt"
+                                ]
+                            }
+                        },
+                        "violations": {
+                            "type": "array",
+                            "description": (
+                                "Verified Evidence that negates an action precondition"
+                            ),
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "evidence_id": {"type": "string"},
+                                    "precondition_id": {"type": "string"}
+                                },
+                                "required": ["evidence_id", "precondition_id"]
+                            }
+                        },
+                        "invalidation_reason": {
+                            "type": "string",
+                            "description": (
+                                "Why the action is invalid; required with violations"
+                            )
+                        },
+                        "prohibited_targets": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Mutation targets protected if this action is invalidated"
+                            )
+                        },
+                        "prohibited_effects": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": ["create", "modify", "delete", "move"]
+                            },
+                            "description": (
+                                "Mutation effects protected if this action is invalidated"
+                            )
                         }
                     },
                     "required": ["id", "content", "status"]
