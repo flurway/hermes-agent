@@ -197,12 +197,6 @@ class TaskStateManager:
     def record_verified_evidence(self, evidence: Evidence) -> Evidence:
         """Accept Evidence only when its excerpt exists in real Tool Result."""
         item = copy.deepcopy(evidence)
-        item.id = _required(item.id, "evidence.id")
-        item.fact = _required(item.fact, "evidence.fact")
-        item.source_tool_call_id = _required(
-            item.source_tool_call_id, "source_tool_call_id"
-        )
-        item.source_excerpt = _required(item.source_excerpt, "source_excerpt")
 
         def mutate(state: TaskStateSnapshot):
             return self._record_verified_evidence_on_state(state, item)
@@ -337,6 +331,23 @@ class TaskStateManager:
         state: TaskStateSnapshot, item: Evidence
     ) -> Evidence:
         item = copy.deepcopy(item)
+        item.id = _required(item.id, "evidence.id")
+        item.fact = _required(item.fact, "evidence.fact")
+        item.source_tool_call_id = _required(
+            item.source_tool_call_id, "evidence.source_tool_call_id"
+        )
+        item.source_excerpt = _required(
+            item.source_excerpt, "evidence.source_excerpt"
+        )
+        item.tool_name = _optional(item.tool_name) or ""
+        item.source_tool_result_id = _optional(item.source_tool_result_id)
+        item.source_result_hash = _optional(item.source_result_hash)
+        item.created_turn = int(item.created_turn)
+
+        existing = state.evidence.get(item.id)
+        if existing is not None and not _same_evidence_submission(existing, item):
+            raise TaskStateError(f"evidence {item.id!r} is immutable")
+
         source = state.tool_results.get(item.source_tool_call_id)
         if source is None:
             raise EvidenceProvenanceError("unknown source_tool_call_id")
@@ -358,9 +369,15 @@ class TaskStateManager:
             )
         item.tool_name = source.tool_name
         item.source_result_hash = source.result_hash
-        existing = state.evidence.get(item.id)
-        if existing is not None and existing != item:
+        if existing is not None and item.source_tool_result_id is None:
+            item.source_tool_result_id = existing.source_tool_result_id
+        if existing is not None and not _same_evidence_identity(existing, item):
             raise TaskStateError(f"evidence {item.id!r} is immutable")
+        if existing is not None:
+            # An identical Evidence submission is an idempotent replay. Keep
+            # authoritative lifecycle metadata from the first acceptance,
+            # especially created_turn (and any later retraction state).
+            return existing
         state.evidence[item.id] = item
         return item
 
@@ -490,6 +507,51 @@ def _effects(values: Iterable[Any]) -> list[MutationEffect]:
     return result
 
 
+def _same_evidence_submission(existing: Evidence, incoming: Evidence) -> bool:
+    """Compare model-supplied immutable fields, treating derived fields as optional."""
+    if (
+        existing.id != incoming.id
+        or existing.fact != incoming.fact
+        or existing.source_tool_call_id != incoming.source_tool_call_id
+        or existing.source_excerpt != incoming.source_excerpt
+    ):
+        return False
+    if incoming.tool_name and existing.tool_name != incoming.tool_name:
+        return False
+    if (
+        incoming.source_result_hash
+        and existing.source_result_hash != incoming.source_result_hash
+    ):
+        return False
+    if (
+        incoming.source_tool_result_id is not None
+        and existing.source_tool_result_id != incoming.source_tool_result_id
+    ):
+        return False
+    return True
+
+
+def _same_evidence_identity(existing: Evidence, incoming: Evidence) -> bool:
+    """Compare immutable Evidence identity while excluding lifecycle metadata."""
+    return (
+        existing.id,
+        existing.tool_name,
+        existing.fact,
+        existing.source_tool_call_id,
+        existing.source_tool_result_id,
+        existing.source_result_hash,
+        existing.source_excerpt,
+    ) == (
+        incoming.id,
+        incoming.tool_name,
+        incoming.fact,
+        incoming.source_tool_call_id,
+        incoming.source_tool_result_id,
+        incoming.source_result_hash,
+        incoming.source_excerpt,
+    )
+
+
 def _parse_todo_updates(todos: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     if isinstance(todos, (str, bytes, dict)):
         raise TypeError("todos must be an iterable of objects")
@@ -522,16 +584,11 @@ def _parse_todo_updates(todos: Iterable[dict[str, Any]]) -> list[dict[str, Any]]
 
         evidence = [
             Evidence(
-                id=_required(item.get("id"), "evidence.id"),
+                id=item.get("id"),
                 tool_name="",
-                fact=_required(item.get("fact"), "evidence.fact"),
-                source_tool_call_id=_required(
-                    item.get("source_tool_call_id"),
-                    "evidence.source_tool_call_id",
-                ),
-                source_excerpt=_required(
-                    item.get("source_excerpt"), "evidence.source_excerpt"
-                ),
+                fact=item.get("fact"),
+                source_tool_call_id=item.get("source_tool_call_id"),
+                source_excerpt=item.get("source_excerpt"),
             )
             for item in _object_list(raw.get("evidence", []), "evidence")
         ]
