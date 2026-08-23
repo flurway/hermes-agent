@@ -1575,6 +1575,24 @@ def _inherit_parent_base_url(parent_agent, fallback_base_url: Optional[str]) -> 
     return fallback_base_url or None
 
 
+def _configure_child_state_validation(parent_agent, child) -> None:
+    """Stamp host-owned State Validation enablement and parent authority."""
+    from agent.state_validation_runtime import state_validation_enabled
+
+    enabled = state_validation_enabled(parent_agent)
+    try:
+        parent_session_id = vars(parent_agent).get("session_id")
+    except TypeError:
+        parent_session_id = getattr(parent_agent, "session_id", None)
+    parent_session_id = (
+        parent_session_id if isinstance(parent_session_id, str) else ""
+    )
+    child._state_validation_enabled = enabled
+    child._state_validation_inherited_parent_session_id = (
+        parent_session_id if enabled else ""
+    )
+
+
 def _build_child_agent(
     task_index: int,
     goal: str,
@@ -2005,6 +2023,10 @@ def _build_child_agent(
     child._parent_subagent_id = parent_subagent_id
     child._subagent_goal = goal
     child._parent_turn_id = getattr(parent_agent, "_current_turn_id", "") or ""
+    # Phase 6: delegation inherits the parent's effective State Validation
+    # enablement and stamps the trusted authority source on the child object.
+    # This is host-owned runtime metadata, never a model/tool argument.
+    _configure_child_state_validation(parent_agent, child)
     # Ownership chain for the model-facing control plane (action=list/steer/
     # stop): a parent may only control agents whose weakref chain reaches it.
     # Weakref so a finished parent can be collected while a detached child
@@ -2733,6 +2755,15 @@ def _run_single_child(
             except Exception as e:
                 logger.debug("worktree isolation setup failed: %s", e)
             if _worktree_info is not None:
+                # State Validation maps inherited absolute repo targets from
+                # the parent's checkout into the child's isolated checkout.
+                # Relative targets continue to resolve through child_task_id.
+                child._state_validation_parent_repo_root = str(
+                    _worktree_info.get("repo_root") or ""
+                )
+                child._state_validation_child_repo_root = str(
+                    _worktree_info.get("path") or ""
+                )
                 try:
                     from tools.terminal_tool import record_session_cwd as _rsc
 
@@ -2745,6 +2776,32 @@ def _run_single_child(
                 from tools.subagent_worktree import build_worktree_context_note
 
                 goal = goal + build_worktree_context_note(_worktree_info)
+
+        # Establish inherited safety BEFORE child.run_conversation can reach
+        # an LLM or execute a tool. Session creation is normally lazy, but the
+        # projection row has a foreign key to this child session, so create the
+        # row here and abort startup if either operation cannot complete.
+        _child_runtime_state = vars(child)
+        if _child_runtime_state.get("_state_validation_enabled") is True:
+            _authority_source = _child_runtime_state.get(
+                "_state_validation_inherited_parent_session_id"
+            )
+            if not isinstance(_authority_source, str) or not _authority_source:
+                raise RuntimeError(
+                    "State Validation-enabled delegated child has no trusted "
+                    "parent session authority; child startup aborted"
+                )
+            child._ensure_db_session()
+            if not getattr(child, "_session_db_created", False):
+                raise RuntimeError(
+                    "State Validation could not create the delegated child "
+                    "session; child startup aborted before tool execution"
+                )
+            from agent.state_validation_authority import (
+                initialize_inherited_constraints,
+            )
+
+            initialize_inherited_constraints(child)
 
         wall_start = time.time()
         parent_reads_snapshot = (

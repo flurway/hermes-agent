@@ -17,6 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from agent.state_validation_gates import StateValidationBlock
+from agent.state_validation_authority import (
+    InheritedAuthorityUnavailable,
+    load_effective_task_state,
+)
 from agent.state_validation_runtime import state_validation_enabled
 from tools.path_utils import canonicalize_path
 from tools.task_state import (
@@ -24,7 +28,6 @@ from tools.task_state import (
     ExecutionStatus,
     InvalidationConstraint,
     MutationEffect,
-    TaskStateManager,
     ValidityStatus,
 )
 
@@ -150,7 +153,20 @@ def prepare_opaque_tool_audit(
         return None, None
 
     try:
-        snapshot = TaskStateManager(session_db, session_id).snapshot()
+        snapshot = load_effective_task_state(agent)
+    except InheritedAuthorityUnavailable as exc:
+        logger.exception(
+            "State Validation delegated authority unavailable before %s",
+            function_name,
+        )
+        return None, StateValidationBlock(
+            layer="inherited_authority",
+            reason=str(exc),
+            recommended_next_action=(
+                "Restore the parent/child authoritative state connection before "
+                "retrying the opaque tool."
+            ),
+        )
     except Exception:
         logger.exception("State Validation could not load state before %s", function_name)
         return None, StateValidationBlock(

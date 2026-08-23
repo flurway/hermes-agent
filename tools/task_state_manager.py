@@ -25,6 +25,24 @@ from tools.task_state_models import (
 )
 
 
+_INHERITED_CONSTRAINT_PREFIX = "inherited:"
+
+
+def inherited_constraint_id(
+    source_session_id: str,
+    source_constraint_id: str,
+) -> str:
+    """Return a bounded identity for one constraint's original authority."""
+    source_session_id = _required(source_session_id, "source_session_id")
+    source_constraint_id = _required(
+        source_constraint_id, "source_constraint_id"
+    )
+    digest = hashlib.sha256(
+        f"{source_session_id}\0{source_constraint_id}".encode("utf-8")
+    ).hexdigest()[:24]
+    return f"{_INHERITED_CONSTRAINT_PREFIX}{digest}"
+
+
 class TaskStateManager:
     """Causal task-state machine with synchronous SQLite write-through."""
 
@@ -278,6 +296,128 @@ class TaskStateManager:
             ]
         return sorted(result, key=lambda item: item.id)
 
+    def sync_inherited_constraints(
+        self,
+        *,
+        source_session_id: str,
+        source_state_version: int,
+        constraints: Iterable[InvalidationConstraint],
+    ) -> list[InvalidationConstraint]:
+        """Replace only the child's read-only inherited safety projection.
+
+        Parent Actions, Evidence, Preconditions, and Tool Result provenance are
+        deliberately not accepted here. Each effective ACTIVE constraint is
+        assigned a deterministic bounded identity derived from its original
+        source session + constraint id, so nested delegation does not grow an
+        ever-longer prefix. Child-local authority is left untouched.
+        """
+        source_session_id = _required(
+            source_session_id, "source_session_id"
+        )
+        source_state_version = int(source_state_version)
+        if source_state_version < 0:
+            raise ValueError("source_state_version must be >= 0")
+
+        projected: dict[str, InvalidationConstraint] = {}
+        for raw in constraints:
+            if not isinstance(raw, InvalidationConstraint):
+                raise TypeError(
+                    "constraints must contain InvalidationConstraint values"
+                )
+            if raw.status is not ConstraintStatus.ACTIVE:
+                raise ValueError(
+                    "only ACTIVE constraints may enter an inherited projection"
+                )
+
+            origin_session_id = (
+                _required(raw.source_session_id, "constraint.source_session_id")
+                if raw.is_inherited and raw.source_session_id
+                else source_session_id
+            )
+            origin_constraint_id = (
+                _required(
+                    raw.source_constraint_id,
+                    "constraint.source_constraint_id",
+                )
+                if raw.is_inherited and raw.source_constraint_id
+                else _required(raw.id, "constraint.id")
+            )
+            item = copy.deepcopy(raw)
+            item.id = inherited_constraint_id(
+                origin_session_id,
+                origin_constraint_id,
+            )
+            item.action_id = _required(item.action_id, "constraint.action_id")
+            item.action_description = _required(
+                item.action_description,
+                "constraint.action_description",
+            )
+            item.invalidation_reason = _required(
+                item.invalidation_reason,
+                "constraint.invalidation_reason",
+            )
+            item.prohibited_targets = (
+                []
+                if item.target_mapping_failed
+                else _strings(item.prohibited_targets)
+            )
+            item.prohibited_effects = _effects(item.prohibited_effects)
+            item.supporting_evidence_ids = _strings(
+                item.supporting_evidence_ids
+            )
+            item.status = ConstraintStatus.ACTIVE
+            item.is_inherited = True
+            item.source_session_id = origin_session_id
+            item.source_constraint_id = origin_constraint_id
+            item.target_mapping_failed = bool(item.target_mapping_failed)
+            if item.id in projected:
+                raise TaskStateError(
+                    f"duplicate inherited constraint identity {item.id!r}"
+                )
+            projected[item.id] = item
+
+        with self._lock:
+            current = {
+                key: value
+                for key, value in self._state.constraints.items()
+                if value.is_inherited
+            }
+            if (
+                self._state.inherited_from_session_id == source_session_id
+                and self._state.inherited_from_state_version
+                == source_state_version
+                and current == projected
+            ):
+                return [
+                    copy.deepcopy(projected[key])
+                    for key in sorted(projected)
+                ]
+
+            def mutate(state: TaskStateSnapshot):
+                for constraint_id in [
+                    key
+                    for key, value in state.constraints.items()
+                    if value.is_inherited
+                ]:
+                    del state.constraints[constraint_id]
+                for constraint_id, constraint in projected.items():
+                    existing = state.constraints.get(constraint_id)
+                    if existing is not None and not existing.is_inherited:
+                        raise TaskStateError(
+                            "inherited constraint identity collides with local "
+                            f"constraint {constraint_id!r}"
+                        )
+                    state.constraints[constraint_id] = copy.deepcopy(
+                        constraint
+                    )
+                state.inherited_from_session_id = source_session_id
+                state.inherited_from_state_version = source_state_version
+                return [
+                    state.constraints[key] for key in sorted(projected)
+                ]
+
+            return self._commit(mutate)
+
     def _ensure_action_on_state(
         self,
         state: TaskStateSnapshot,
@@ -413,6 +553,10 @@ class TaskStateManager:
 
         constraint_id = f"invalidated:{action_id}"
         constraint = state.constraints.get(constraint_id)
+        if constraint is not None and constraint.is_inherited:
+            raise TaskStateError(
+                f"local invalidation cannot mutate inherited constraint {constraint_id!r}"
+            )
         if constraint is None:
             constraint = InvalidationConstraint(
                 id=constraint_id,

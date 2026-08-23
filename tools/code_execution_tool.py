@@ -647,6 +647,108 @@ def _call(tool_name, args):
 
 # Terminal parameters that must not be used from ephemeral sandbox scripts
 _TERMINAL_BLOCKED_PARAMS = {"background", "pty", "notify_on_complete", "watch_patterns"}
+_NESTED_RPC_HOST_OWNED_FIELDS = frozenset(
+    {
+        "session_id",
+        "task_id",
+        "tool_call_id",
+        "turn_id",
+        "api_request_id",
+        "authority_agent",
+    }
+)
+
+
+def _dispatch_nested_tool_rpc(
+    *,
+    authority_agent,
+    function_name: str,
+    function_args: Any,
+    task_id: str,
+    allowed_tools: frozenset,
+) -> str:
+    """Dispatch one sandbox request with host-owned Agent/session authority.
+
+    The RPC payload contributes only the tool name and arguments. The AIAgent,
+    session id, task id, and generated tool-call id all come from the enclosing
+    execute_code invocation, so sandbox code cannot select another session to
+    escape its authoritative constraints.
+    """
+    from model_tools import handle_function_call
+
+    if function_name not in allowed_tools:
+        return tool_error(
+            f"Tool {function_name!r} is not available in execute_code"
+        )
+    args = dict(function_args) if isinstance(function_args, dict) else {}
+    # These are execution-context identities, not tool arguments. Even a
+    # sandbox script that bypasses the generated stub and calls the private
+    # transport primitive cannot overwrite values supplied by the host.
+    for field in _NESTED_RPC_HOST_OWNED_FIELDS:
+        args.pop(field, None)
+    if authority_agent is None:
+        # Backward-compatible direct execute_code() callers do not have an
+        # AIAgent runtime. Real Agent tool execution always supplies one.
+        return handle_function_call(
+            function_name,
+            args,
+            task_id=task_id,
+        )
+
+    trusted_session_id = str(
+        getattr(authority_agent, "session_id", "") or ""
+    )
+    if not trusted_session_id:
+        return tool_error(
+            "Nested execute_code Tool RPC has no trusted session authority"
+        )
+    trusted_tool_call_id = f"execute-code-rpc:{uuid.uuid4().hex}"
+
+    def _execute(final_args: dict[str, Any]) -> str:
+        return handle_function_call(
+            function_name,
+            final_args,
+            task_id=task_id,
+            tool_call_id=trusted_tool_call_id,
+            session_id=trusted_session_id,
+            turn_id=str(
+                getattr(authority_agent, "_current_turn_id", "") or ""
+            ),
+            api_request_id=str(
+                getattr(
+                    authority_agent,
+                    "_current_api_request_id",
+                    "",
+                )
+                or ""
+            ),
+            enabled_tools=list(allowed_tools),
+            skip_pre_tool_call_hook=True,
+            skip_tool_request_middleware=True,
+            skip_tool_execution_middleware=True,
+            enabled_toolsets=getattr(
+                authority_agent,
+                "enabled_toolsets",
+                None,
+            ),
+            disabled_toolsets=getattr(
+                authority_agent,
+                "disabled_toolsets",
+                None,
+            ),
+        )
+
+    from agent.tool_executor import _run_agent_tool_execution_middleware
+
+    managed = _run_agent_tool_execution_middleware(
+        authority_agent,
+        function_name=function_name,
+        function_args=args,
+        effective_task_id=task_id or "default",
+        tool_call_id=trusted_tool_call_id,
+        execute=_execute,
+    )
+    return managed.result
 
 
 def _rpc_server_loop(
@@ -658,13 +760,12 @@ def _rpc_server_loop(
     allowed_tools: frozenset,
     stop_event: threading.Event,
     rpc_token: str,
+    authority_agent=None,
 ):
     """
     Accept one client connection and dispatch tool-call requests until
     the client disconnects or the call limit is reached.
     """
-    from model_tools import handle_function_call
-
     conn = None
     try:
         server_sock.settimeout(0.05)
@@ -745,8 +846,12 @@ def _rpc_server_loop(
                 # their status prints don't leak into the CLI spinner.
                 try:
                     with thread_scoped_silence():
-                        result = handle_function_call(
-                            tool_name, tool_args, task_id=task_id
+                        result = _dispatch_nested_tool_rpc(
+                            authority_agent=authority_agent,
+                            function_name=tool_name,
+                            function_args=tool_args,
+                            task_id=task_id,
+                            allowed_tools=allowed_tools,
                         )
                 except Exception as exc:
                     logger.error("Tool call failed in sandbox: %s", exc, exc_info=True)
@@ -928,6 +1033,7 @@ def _rpc_poll_loop(
     allowed_tools: frozenset,
     stop_event: threading.Event,
     rpc_token: str,
+    authority_agent=None,
 ):
     """Poll the remote filesystem for tool call requests and dispatch them.
 
@@ -935,8 +1041,6 @@ def _rpc_poll_loop(
     independent process, so these calls run safely concurrent with the
     script-execution thread.
     """
-    from model_tools import handle_function_call
-
     poll_interval = 0.1  # 100 ms
 
     quoted_rpc_dir = shlex.quote(rpc_dir)
@@ -1020,8 +1124,12 @@ def _rpc_poll_loop(
                     # Dispatch through the standard tool handler
                     try:
                         with thread_scoped_silence():
-                            tool_result = handle_function_call(
-                                tool_name, tool_args, task_id=task_id
+                            tool_result = _dispatch_nested_tool_rpc(
+                                authority_agent=authority_agent,
+                                function_name=tool_name,
+                                function_args=tool_args,
+                                task_id=task_id,
+                                allowed_tools=allowed_tools,
                             )
                     except Exception as exc:
                         logger.error("Tool call failed in remote sandbox: %s",
@@ -1064,6 +1172,7 @@ def _execute_remote(
     code: str,
     task_id: Optional[str],
     enabled_tools: Optional[List[str]],
+    authority_agent=None,
 ) -> str:
     """Run a script on the remote terminal backend via file-based RPC.
 
@@ -1136,7 +1245,7 @@ def _execute_remote(
             args=(
                 env, f"{sandbox_dir}/rpc", effective_task_id,
                 tool_call_log, tool_call_counter, max_tool_calls,
-                sandbox_tools, stop_event, rpc_token,
+                sandbox_tools, stop_event, rpc_token, authority_agent,
             ),
             daemon=True,
         )
@@ -1256,6 +1365,7 @@ def execute_code(
     code: str,
     task_id: Optional[str] = None,
     enabled_tools: Optional[List[str]] = None,
+    authority_agent=None,
 ) -> str:
     """
     Run a Python script in a sandboxed child process with RPC access
@@ -1321,7 +1431,12 @@ def execute_code(
         clear_current_thread_interrupt()
 
     if env_type != "local":
-        return _execute_remote(code, task_id, enabled_tools)
+        return _execute_remote(
+            code,
+            task_id,
+            enabled_tools,
+            authority_agent=authority_agent,
+        )
 
     # --- Local execution path (UDS) --- below this line is unchanged ---
 
@@ -1415,7 +1530,8 @@ def execute_code(
             target=propagate_context_to_thread(_rpc_server_loop),
             args=(
                 server_sock, task_id, tool_call_log,
-                tool_call_counter, max_tool_calls, sandbox_tools, stop_event, rpc_token,
+                tool_call_counter, max_tool_calls, sandbox_tools, stop_event,
+                rpc_token, authority_agent,
             ),
             daemon=True,
         )
@@ -2200,6 +2316,7 @@ def _execute_code_handler(args: dict, **kwargs) -> str:
         code=code or "",
         task_id=kwargs.get("task_id"),
         enabled_tools=kwargs.get("enabled_tools"),
+        authority_agent=kwargs.get("authority_agent"),
     )
 
 

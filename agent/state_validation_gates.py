@@ -15,13 +15,16 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+from agent.state_validation_authority import (
+    InheritedAuthorityUnavailable,
+    load_effective_task_state,
+)
 from agent.state_validation_runtime import state_validation_enabled
 from tools.path_utils import canonicalize_path
 from tools.task_state import (
     ConstraintStatus,
     ExecutionStatus,
     MutationEffect,
-    TaskStateManager,
     ValidityStatus,
 )
 
@@ -105,7 +108,7 @@ def validate_pre_execution(
         return None
 
     try:
-        snapshot = TaskStateManager(session_db, session_id).snapshot()
+        snapshot = load_effective_task_state(agent)
 
         # Layer 1: every explicit mutation must belong to exactly one active,
         # semantically valid authoritative action.
@@ -231,6 +234,20 @@ def validate_pre_execution(
                 )
 
         return None
+    except InheritedAuthorityUnavailable as exc:
+        logger.warning(
+            "State Validation blocked %s because delegated authority is unavailable",
+            function_name,
+            exc_info=True,
+        )
+        return StateValidationBlock(
+            layer="inherited_authority",
+            reason=str(exc),
+            recommended_next_action=(
+                "Restore the parent/child authoritative state connection before "
+                "retrying the mutation."
+            ),
+        )
     except Exception:
         logger.warning(
             "State Validation pre-execution gate failed open for %s",

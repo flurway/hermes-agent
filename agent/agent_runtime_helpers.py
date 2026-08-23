@@ -3263,6 +3263,8 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
             )
             if skip_tool_execution_middleware:
                 dispatch_kwargs["skip_tool_execution_middleware"] = True
+            if function_name == "execute_code":
+                dispatch_kwargs["authority_agent"] = agent
             return _ra().handle_function_call(
                 function_name,
                 next_args,

@@ -31,7 +31,23 @@ def state_validation_enabled(agent: Any) -> bool:
     A per-agent override is useful for tests/embedded frontends. Otherwise an
     explicit environment flag enables the feature. The default is off.
     """
-    override = getattr(agent, "_state_validation_enabled", None)
+    # Read the instance dictionary first so permissive test/proxy objects such
+    # as MagicMock cannot fabricate a truthy "override" via __getattr__.
+    try:
+        override = vars(agent).get("_state_validation_enabled")
+    except TypeError:
+        override = getattr(agent, "_state_validation_enabled", None)
+    if override is None:
+        # Preserve simple class/property-backed boolean test doubles and
+        # embedders, while refusing permissive proxies (notably MagicMock)
+        # that fabricate an arbitrary truthy object for every attribute.
+        inherited_override = getattr(
+            agent,
+            "_state_validation_enabled",
+            None,
+        )
+        if isinstance(inherited_override, bool):
+            override = inherited_override
     if override is not None:
         return bool(override)
     return os.getenv(_STATE_VALIDATION_ENV, "").strip().lower() in _TRUE_VALUES

@@ -2443,6 +2443,9 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                             tool_request_middleware_trace=list(middleware_trace),
                             enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                             disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                            authority_agent=(
+                                agent if function_name == "execute_code" else None
+                            ),
                         )
 
                 (
@@ -2525,6 +2528,9 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                             tool_request_middleware_trace=list(middleware_trace),
                             enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                             disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                            authority_agent=(
+                                agent if function_name == "execute_code" else None
+                            ),
                         )
 
                 (

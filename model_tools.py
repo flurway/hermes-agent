@@ -1205,6 +1205,7 @@ def handle_function_call(
     tool_request_middleware_trace: Optional[List[Dict[str, Any]]] = None,
     enabled_toolsets: Optional[List[str]] = None,
     disabled_toolsets: Optional[List[str]] = None,
+    authority_agent: Any = None,
 ) -> str:
     """
     Main function call dispatcher that routes calls to the tool registry.
@@ -1226,6 +1227,9 @@ def handle_function_call(
                        matching ``get_tool_definitions`` semantics.
         disabled_toolsets: The session's disabled toolsets, applied as a
                        subtraction when scoping the bridge catalog.
+        authority_agent: Host-owned AIAgent identity used only by execute_code
+                       to authorize nested Tool RPC calls. It is never sourced
+                       from model arguments or the sandbox request.
 
     Returns:
         Function result as a JSON string.
@@ -1344,6 +1348,7 @@ def handle_function_call(
                 tool_request_middleware_trace=list(_tool_middleware_trace),
                 enabled_toolsets=enabled_toolsets,
                 disabled_toolsets=disabled_toolsets,
+                authority_agent=authority_agent,
             )
 
     _tool_original_args = dict(function_args)
@@ -1500,6 +1505,7 @@ def handle_function_call(
                         task_id=task_id,
                         session_id=session_id,
                         enabled_tools=sandbox_enabled,
+                        authority_agent=authority_agent,
                     )
             else:
                 def _dispatch(next_args: Dict[str, Any]) -> Any:

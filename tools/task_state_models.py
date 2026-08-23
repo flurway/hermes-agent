@@ -123,6 +123,9 @@ class InvalidationConstraint:
     origin_user_turn: int = 0
     supporting_evidence_ids: list[str] = field(default_factory=list)
     is_inherited: bool = False
+    source_session_id: Optional[str] = None
+    source_constraint_id: Optional[str] = None
+    target_mapping_failed: bool = False
 
 
 @dataclass
@@ -132,6 +135,8 @@ class TaskStateSnapshot:
     constraints: dict[str, InvalidationConstraint] = field(default_factory=dict)
     tool_results: dict[str, ToolResultProvenance] = field(default_factory=dict)
     state_version: int = 0
+    inherited_from_session_id: Optional[str] = None
+    inherited_from_state_version: Optional[int] = None
 
     def format_for_prompt(self) -> Optional[str]:
         """Render a bounded, read-only model view of authoritative state."""
@@ -140,6 +145,8 @@ class TaskStateSnapshot:
     def to_dict(self) -> dict[str, Any]:
         return {
             "state_version": self.state_version,
+            "inherited_from_session_id": self.inherited_from_session_id,
+            "inherited_from_state_version": self.inherited_from_state_version,
             "actions": {key: encode(value) for key, value in self.actions.items()},
             "evidence": {key: encode(value) for key, value in self.evidence.items()},
             "constraints": {
@@ -171,6 +178,14 @@ class TaskStateSnapshot:
                     for key, value in object_map(raw.get("tool_results")).items()
                 },
                 state_version=int(raw.get("state_version", 0)),
+                inherited_from_session_id=raw.get(
+                    "inherited_from_session_id"
+                ),
+                inherited_from_state_version=(
+                    int(raw["inherited_from_state_version"])
+                    if raw.get("inherited_from_state_version") is not None
+                    else None
+                ),
             )
             validate_snapshot_keys(state)
             return state
@@ -398,6 +413,9 @@ def constraint_from_dict(raw: dict[str, Any]) -> InvalidationConstraint:
         origin_user_turn=int(raw.get("origin_user_turn", 0)),
         supporting_evidence_ids=list(raw.get("supporting_evidence_ids", [])),
         is_inherited=bool(raw.get("is_inherited", False)),
+        source_session_id=raw.get("source_session_id"),
+        source_constraint_id=raw.get("source_constraint_id"),
+        target_mapping_failed=bool(raw.get("target_mapping_failed", False)),
     )
 
 
@@ -412,10 +430,31 @@ def object_map(value: Any) -> dict[str, dict[str, Any]]:
 
 
 def validate_snapshot_keys(state: TaskStateSnapshot) -> None:
+    projection_fields = (
+        state.inherited_from_session_id,
+        state.inherited_from_state_version,
+    )
+    if (projection_fields[0] is None) != (projection_fields[1] is None):
+        raise ValueError(
+            "inherited projection session/version metadata must be paired"
+        )
+    if (
+        state.inherited_from_state_version is not None
+        and state.inherited_from_state_version < 0
+    ):
+        raise ValueError("inherited projection state_version must be >= 0")
     for values in (state.actions, state.evidence, state.constraints):
         for key, value in values.items():
             if key != value.id:
                 raise ValueError(f"map key {key!r} != embedded id {value.id!r}")
+    for constraint in state.constraints.values():
+        if constraint.is_inherited and not (
+            constraint.source_session_id
+            and constraint.source_constraint_id
+        ):
+            raise ValueError(
+                f"inherited constraint {constraint.id!r} lacks source identity"
+            )
     for key, value in state.tool_results.items():
         if key != value.tool_call_id:
             raise ValueError(

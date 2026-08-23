@@ -5,7 +5,7 @@ separate implementation modules.
 """
 
 from hermes_state_task_state import TaskStateVersionConflictError
-from tools.task_state_manager import TaskStateManager
+from tools.task_state_manager import TaskStateManager, inherited_constraint_id
 from tools.task_state_models import (
     ActionState,
     ConstraintStatus,
@@ -44,4 +44,5 @@ __all__ = [
     "ToolResultProvenance",
     "ValidityStatus",
     "format_task_state_for_prompt",
+    "inherited_constraint_id",
 ]
