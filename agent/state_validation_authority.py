@@ -13,6 +13,7 @@ import copy
 import logging
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,61 @@ logger = logging.getLogger(__name__)
 
 class InheritedAuthorityUnavailable(RuntimeError):
     """A delegated mutation cannot prove that parent safety was inherited."""
+
+
+@dataclass
+class StateValidationAuthority:
+    """Host-owned identity used by nested execute_code Tool RPC.
+
+    This object never crosses into the sandbox request or model-facing tool
+    schema. ``SessionDB`` is internally thread-safe and preserves the exact
+    profile/state.db identity already bound to the outer Agent, including
+    non-default profile databases and delegated children's dedicated handles.
+    """
+
+    session_id: str
+    _session_db: Any
+    _state_validation_enabled: bool
+    _state_validation_inherited_parent_session_id: str = ""
+    _state_validation_parent_repo_root: str = ""
+    _state_validation_child_repo_root: str = ""
+    _state_validation_inherited_refresh_error: Any = None
+
+
+def capture_state_validation_authority(agent: Any) -> StateValidationAuthority:
+    """Capture trusted Agent/session authority before entering execute_code."""
+    from agent.state_validation_runtime import state_validation_enabled
+
+    try:
+        runtime = vars(agent)
+    except TypeError:
+        runtime = {}
+
+    def _runtime_string(name: str, fallback: str = "") -> str:
+        value = runtime.get(name, fallback)
+        return value if isinstance(value, str) else ""
+
+    session_id = _runtime_string("session_id")
+    if not session_id:
+        value = getattr(agent, "session_id", "")
+        session_id = value if isinstance(value, str) else ""
+    session_db = runtime.get("_session_db")
+    if session_db is None:
+        session_db = getattr(agent, "_session_db", None)
+    return StateValidationAuthority(
+        session_id=session_id,
+        _session_db=session_db,
+        _state_validation_enabled=state_validation_enabled(agent),
+        _state_validation_inherited_parent_session_id=_runtime_string(
+            "_state_validation_inherited_parent_session_id"
+        ),
+        _state_validation_parent_repo_root=_runtime_string(
+            "_state_validation_parent_repo_root"
+        ),
+        _state_validation_child_repo_root=_runtime_string(
+            "_state_validation_child_repo_root"
+        ),
+    )
 
 
 def initialize_inherited_constraints(agent: Any) -> TaskStateSnapshot:
@@ -222,6 +278,8 @@ def _map_constraint_for_child(
 
 __all__ = [
     "InheritedAuthorityUnavailable",
+    "StateValidationAuthority",
+    "capture_state_validation_authority",
     "initialize_inherited_constraints",
     "load_effective_task_state",
 ]

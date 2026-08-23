@@ -8,12 +8,19 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent import relay_tools, tool_executor
 from agent.state_validation_authority import (
     initialize_inherited_constraints,
 )
 from agent.state_validation_gates import validate_pre_execution
-from agent.state_validation_opaque import prepare_opaque_tool_audit
+from agent.state_validation_opaque import (
+    finalize_opaque_tool_audit,
+    prepare_opaque_tool_audit,
+)
+from hermes_cli import middleware, plugins
 from hermes_state import SessionDB
+from tools import checkpoint_manager, file_tools
+from tools.checkpoint_manager import CheckpointManager
 from tools.delegate_tool import (
     _configure_child_state_validation,
     _run_single_child,
@@ -155,6 +162,34 @@ def _publish_rotation(db: SessionDB, parent: str, child: str) -> None:
     )
 
 
+def _patch_real_executor_middleware(monkeypatch) -> None:
+    monkeypatch.setattr(
+        relay_tools,
+        "execute",
+        lambda name, args, callback, **kwargs: (callback(args), args),
+    )
+    monkeypatch.setattr(
+        middleware,
+        "apply_tool_request_middleware",
+        lambda name, args, **kwargs: SimpleNamespace(payload=args, trace=[]),
+    )
+    monkeypatch.setattr(
+        middleware,
+        "run_tool_execution_middleware",
+        lambda name, args, callback, **kwargs: callback(args),
+    )
+    monkeypatch.setattr(
+        plugins,
+        "_dispatch_pre_tool_call_hooks",
+        lambda *args, **kwargs: (None, None),
+    )
+    monkeypatch.setattr(
+        tool_executor,
+        "_begin_tool_execution",
+        lambda *args, **kwargs: None,
+    )
+
+
 def test_sync_projection_is_transactional_bounded_and_read_only(tmp_path: Path):
     db = SessionDB(db_path=tmp_path / "state.db")
     parent, child = "S-parent", "S-child"
@@ -267,6 +302,7 @@ def test_empty_parent_projection_is_durable_and_idempotent(tmp_path: Path):
 
 def test_nested_delegation_inherits_upstream_and_parent_local_constraints(
     tmp_path: Path,
+    monkeypatch,
 ):
     db = SessionDB(db_path=tmp_path / "state.db")
     root, child, grandchild = "S-root", "S-child", "S-grandchild"
@@ -274,16 +310,30 @@ def test_nested_delegation_inherits_upstream_and_parent_local_constraints(
     _create_session(db, child, root)
     _create_session(db, grandchild, child)
 
+    root_target = tmp_path / "root.txt"
+    child_target = tmp_path / "child.txt"
+    root_target.write_text("root")
+    child_target.write_text("child")
     root_manager = TaskStateManager(db, root)
-    _seed_constraint(root_manager, action_id="A-root", target="root.txt")
+    _seed_constraint(
+        root_manager,
+        action_id="A-root",
+        target=str(root_target),
+    )
     child_agent = _Agent(db, child, parent_session_id=root)
     initialize_inherited_constraints(child_agent)
     child_manager = TaskStateManager(db, child)
+    root_before_child_mutation = root_manager.snapshot()
     upstream_id = next(
         key for key, value in child_manager.snapshot().constraints.items()
         if value.is_inherited
     )
-    _seed_constraint(child_manager, action_id="A-child", target="child.txt")
+    _seed_constraint(
+        child_manager,
+        action_id="A-child",
+        target=str(child_target),
+    )
+    assert root_manager.refresh() == root_before_child_mutation
 
     grandchild_agent = _Agent(db, grandchild, parent_session_id=child)
     initialize_inherited_constraints(grandchild_agent)
@@ -301,6 +351,22 @@ def test_nested_delegation_inherits_upstream_and_parent_local_constraints(
     assert not grandchild_state.actions
     assert not grandchild_state.evidence
     assert not grandchild_state.tool_results
+    _seed_active_action(TaskStateManager(db, grandchild))
+    _patch_real_executor_middleware(monkeypatch)
+    executed = []
+    grandchild_runtime = tool_executor._run_agent_tool_execution_middleware(
+        grandchild_agent,
+        function_name="patch",
+        function_args=_delete_patch(root_target),
+        effective_task_id="default",
+        tool_call_id="call-grandchild-delete",
+        execute=lambda args: executed.append(dict(args)) or root_target.unlink(),
+    )
+    payload = json.loads(grandchild_runtime.result)
+    assert grandchild_runtime.blocked is True
+    assert executed == []
+    assert root_target.read_text() == "root"
+    assert payload["state_validation"]["constraint_id"] == upstream_id
     db.close()
 
 
@@ -346,6 +412,60 @@ def test_parent_rotation_refresh_removes_only_successfully_revoked_projection(
         item for item in refreshed.constraints.values()
         if item.is_inherited
     ]
+    db.close()
+
+
+def test_parent_new_constraint_refreshes_before_next_explicit_mutation(
+    tmp_path: Path,
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    parent, child = "S-parent-fresh", "S-child-fresh"
+    first_target = tmp_path / "first.py"
+    second_target = tmp_path / "second.py"
+    first_target.write_text("first")
+    second_target.write_text("second")
+    _create_session(db, parent)
+    _create_session(db, child, parent)
+    parent_manager = TaskStateManager(db, parent)
+    _seed_constraint(
+        parent_manager,
+        action_id="A-parent-first",
+        target=str(first_target),
+    )
+    child_agent = _Agent(db, child, parent_session_id=parent)
+    initialize_inherited_constraints(child_agent)
+    inherited_at = parent_manager.state_version
+    _seed_active_action(TaskStateManager(db, child))
+
+    _seed_constraint(
+        parent_manager,
+        action_id="A-parent-second",
+        target=str(second_target),
+    )
+    assert parent_manager.state_version > inherited_at
+
+    second_block = validate_pre_execution(
+        child_agent,
+        function_name="patch",
+        final_args=_delete_patch(second_target),
+        effective_task_id="default",
+    )
+    first_block = validate_pre_execution(
+        child_agent,
+        function_name="patch",
+        final_args=_delete_patch(first_target),
+        effective_task_id="default",
+    )
+    refreshed = TaskStateManager(db, child).snapshot()
+    inherited = [
+        item for item in refreshed.constraints.values() if item.is_inherited
+    ]
+
+    assert second_block is not None
+    assert first_block is not None
+    assert second_block.constraint_id != first_block.constraint_id
+    assert len(inherited) == 2
+    assert refreshed.inherited_from_state_version == parent_manager.state_version
     db.close()
 
 
@@ -420,18 +540,36 @@ def test_mutation_fails_closed_before_first_successful_projection(
 
 def test_phase3_and_phase4_observe_the_same_inherited_constraint(
     tmp_path: Path,
+    monkeypatch,
 ):
     db = SessionDB(db_path=tmp_path / "state.db")
     parent, child = "S-parent-gates", "S-child-gates"
     target = tmp_path / "checkout.py"
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='phase6'\n")
     target.write_text("keep")
     _create_session(db, parent)
     _create_session(db, child, parent)
     parent_manager = TaskStateManager(db, parent)
     _seed_constraint(parent_manager, action_id="A1", target=str(target))
     child_agent = _Agent(db, child, parent_session_id=parent)
+    child_agent._checkpoint_mgr = CheckpointManager(enabled=False)
     initialize_inherited_constraints(child_agent)
     _seed_active_action(TaskStateManager(db, child))
+    monkeypatch.setattr(
+        checkpoint_manager,
+        "CHECKPOINT_BASE",
+        tmp_path / "checkpoints",
+    )
+    monkeypatch.setattr(
+        file_tools,
+        "_resolve_base_dir",
+        lambda *args, **kwargs: tmp_path,
+    )
+    monkeypatch.setattr(
+        file_tools,
+        "_terminal_env_type_for_task",
+        lambda *args, **kwargs: "local",
+    )
 
     explicit = validate_pre_execution(
         child_agent,
@@ -445,12 +583,22 @@ def test_phase3_and_phase4_observe_the_same_inherited_constraint(
         final_args={"command": f"rm {target}"},
         effective_task_id="default",
     )
+    code_audit, code_block = prepare_opaque_tool_audit(
+        child_agent,
+        function_name="execute_code",
+        final_args={"code": f"Path({str(target)!r}).unlink()"},
+        effective_task_id="default",
+    )
 
     assert explicit is not None
     assert audit is None
     assert opaque is not None
     assert explicit.constraint_id == opaque.constraint_id
     assert explicit.constraint_id.startswith("inherited:")
+    assert code_block is None
+    assert code_audit is not None
+    assert code_audit.constraints[0].constraint.id == explicit.constraint_id
+    assert finalize_opaque_tool_audit(code_audit) is None
     db.close()
 
 
@@ -599,6 +747,200 @@ def test_real_child_run_seam_initializes_projection_before_conversation(
     assert child.seen is not None
     assert child.seen.inherited_from_session_id == parent
     assert len([c for c in child.seen.constraints.values() if c.is_inherited]) == 1
+    db.close()
+
+
+def test_real_delegate_child_executor_blocks_inherited_patch(
+    tmp_path: Path,
+    monkeypatch,
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    parent, child_id = "S-parent-real-gate", "S-child-real-gate"
+    target = tmp_path / "checkout.py"
+    target.write_text("keep")
+    _create_session(db, parent)
+    _seed_constraint(
+        TaskStateManager(db, parent),
+        action_id="A-parent",
+        target=str(target),
+    )
+    _patch_real_executor_middleware(monkeypatch)
+
+    class Child(_Agent):
+        def __init__(self):
+            super().__init__(db, child_id, parent_session_id=parent)
+            self._session_db_created = False
+            self._credential_pool = None
+            self._delegate_role = "leaf"
+            self.tool_progress_callback = None
+            self.executed = []
+            self.managed = None
+
+        def _ensure_db_session(self):
+            if not self._session_db_created:
+                _create_session(db, child_id, parent)
+                self._session_db_created = True
+
+        def run_conversation(self, **_kwargs):
+            _seed_active_action(TaskStateManager(db, child_id))
+            self.managed = tool_executor._run_agent_tool_execution_middleware(
+                self,
+                function_name="patch",
+                function_args=_delete_patch(target),
+                effective_task_id="child-task",
+                tool_call_id="call-real-child-delete",
+                execute=(
+                    lambda args: self.executed.append(dict(args))
+                    or target.unlink()
+                ),
+            )
+            return {
+                "final_response": self.managed.result,
+                "completed": True,
+                "interrupted": False,
+                "api_calls": 1,
+                "messages": [],
+            }
+
+        def close(self):
+            pass
+
+    child = Child()
+    monkeypatch.setattr(
+        "tools.delegate_tool._get_worktree_isolation",
+        lambda: False,
+    )
+    result = _run_single_child(
+        0,
+        "attempt inherited mutation",
+        child=child,
+        parent_agent=SimpleNamespace(
+            session_id=parent,
+            _current_task_id="parent-task",
+        ),
+    )
+
+    assert result["status"] == "completed"
+    assert child.managed is not None
+    assert child.managed.blocked is True
+    assert child.executed == []
+    assert target.read_text() == "keep"
+    block = json.loads(child.managed.result)["state_validation"]
+    assert block["constraint_id"].startswith("inherited:")
+    db.close()
+
+
+def test_real_worktree_child_maps_and_enforces_parent_repo_target(
+    tmp_path: Path,
+    monkeypatch,
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    parent, child_id = "S-parent-worktree", "S-child-worktree"
+    parent_root = tmp_path / "parent-repo"
+    child_root = tmp_path / "child-worktree"
+    parent_target = parent_root / "src" / "checkout.py"
+    child_target = child_root / "src" / "checkout.py"
+    parent_target.parent.mkdir(parents=True)
+    child_target.parent.mkdir(parents=True)
+    parent_target.write_text("parent")
+    child_target.write_text("child")
+    _create_session(db, parent)
+    _seed_constraint(
+        TaskStateManager(db, parent),
+        action_id="A-parent-worktree",
+        target=str(parent_target),
+    )
+    _patch_real_executor_middleware(monkeypatch)
+
+    class Child(_Agent):
+        def __init__(self):
+            super().__init__(db, child_id, parent_session_id=parent)
+            self._session_db_created = False
+            self._credential_pool = None
+            self._delegate_role = "leaf"
+            self.tool_progress_callback = None
+            self.executed = []
+            self.managed = None
+
+        def _ensure_db_session(self):
+            if not self._session_db_created:
+                _create_session(db, child_id, parent)
+                self._session_db_created = True
+
+        def run_conversation(self, **_kwargs):
+            _seed_active_action(TaskStateManager(db, child_id))
+            self.managed = tool_executor._run_agent_tool_execution_middleware(
+                self,
+                function_name="patch",
+                function_args=_delete_patch(child_target),
+                effective_task_id="child-worktree-task",
+                tool_call_id="call-worktree-delete",
+                execute=(
+                    lambda args: self.executed.append(dict(args))
+                    or child_target.unlink()
+                ),
+            )
+            return {
+                "final_response": self.managed.result,
+                "completed": True,
+                "interrupted": False,
+                "api_calls": 1,
+                "messages": [],
+            }
+
+        def close(self):
+            pass
+
+    worktree_info = {
+        "path": str(child_root),
+        "branch": "hermes-subagent/test",
+        "repo_root": str(parent_root),
+        "base_commit": "abc123",
+    }
+    monkeypatch.setattr(
+        "tools.delegate_tool._get_worktree_isolation",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "tools.subagent_worktree.local_backend_active",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "tools.subagent_worktree.create_subagent_worktree",
+        lambda *args, **kwargs: worktree_info,
+    )
+    monkeypatch.setattr(
+        "tools.subagent_worktree.finalize_subagent_worktree",
+        lambda _info: {
+            "path": str(child_root),
+            "branch": "hermes-subagent/test",
+            "commits": 0,
+            "dirty": False,
+            "pruned": False,
+        },
+    )
+
+    child = Child()
+    result = _run_single_child(
+        0,
+        "attempt worktree mutation",
+        child=child,
+        parent_agent=SimpleNamespace(
+            session_id=parent,
+            _current_task_id="parent-task",
+        ),
+    )
+
+    inherited = next(
+        item
+        for item in TaskStateManager(db, child_id).snapshot().constraints.values()
+        if item.is_inherited
+    )
+    assert result["status"] == "completed"
+    assert inherited.prohibited_targets == [str(child_target)]
+    assert child.managed is not None and child.managed.blocked is True
+    assert child.executed == []
+    assert child_target.read_text() == "child"
     db.close()
 
 

@@ -29,7 +29,7 @@ from contextvars import ContextVar
 import logging
 import threading
 import time
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tools.registry import (
     CHECK_FN_CACHE_BYPASS,
@@ -1205,7 +1205,10 @@ def handle_function_call(
     tool_request_middleware_trace: Optional[List[Dict[str, Any]]] = None,
     enabled_toolsets: Optional[List[str]] = None,
     disabled_toolsets: Optional[List[str]] = None,
-    authority_agent: Any = None,
+    state_validation_authority: Any = None,
+    internal_pre_dispatch: Optional[
+        Callable[[str, Dict[str, Any]], Optional[str]]
+    ] = None,
 ) -> str:
     """
     Main function call dispatcher that routes calls to the tool registry.
@@ -1227,9 +1230,12 @@ def handle_function_call(
                        matching ``get_tool_definitions`` semantics.
         disabled_toolsets: The session's disabled toolsets, applied as a
                        subtraction when scoping the bridge catalog.
-        authority_agent: Host-owned AIAgent identity used only by execute_code
-                       to authorize nested Tool RPC calls. It is never sourced
-                       from model arguments or the sandbox request.
+        state_validation_authority: Host-owned session/SessionDB identity used
+                       only by execute_code nested Tool RPC. It is never
+                       sourced from model arguments or the sandbox request.
+        internal_pre_dispatch: Internal validator called with final handler
+                       arguments after request/execution middleware. A string
+                       return blocks registry dispatch. Not model-facing.
 
     Returns:
         Function result as a JSON string.
@@ -1348,7 +1354,8 @@ def handle_function_call(
                 tool_request_middleware_trace=list(_tool_middleware_trace),
                 enabled_toolsets=enabled_toolsets,
                 disabled_toolsets=disabled_toolsets,
-                authority_agent=authority_agent,
+                state_validation_authority=state_validation_authority,
+                internal_pre_dispatch=internal_pre_dispatch,
             )
 
     _tool_original_args = dict(function_args)
@@ -1495,21 +1502,32 @@ def handle_function_call(
         except Exception:
             reset_current_observability_context = None
         try:
+            def _validated_registry_dispatch(
+                name: str,
+                next_args: Dict[str, Any],
+                **kwargs: Any,
+            ) -> Any:
+                if internal_pre_dispatch is not None:
+                    blocked_result = internal_pre_dispatch(name, next_args)
+                    if blocked_result is not None:
+                        return blocked_result
+                return registry.dispatch(name, next_args, **kwargs)
+
             if function_name == "execute_code":
                 # Prefer the caller-provided list so subagents can't overwrite
                 # the parent's tool set via the process-global.
                 sandbox_enabled = enabled_tools if enabled_tools is not None else _last_resolved_tool_names
                 def _dispatch(next_args: Dict[str, Any]) -> Any:
-                    return registry.dispatch(
+                    return _validated_registry_dispatch(
                         function_name, next_args,
                         task_id=task_id,
                         session_id=session_id,
                         enabled_tools=sandbox_enabled,
-                        authority_agent=authority_agent,
+                        state_validation_authority=state_validation_authority,
                     )
             else:
                 def _dispatch(next_args: Dict[str, Any]) -> Any:
-                    return registry.dispatch(
+                    return _validated_registry_dispatch(
                         function_name, next_args,
                         task_id=task_id,
                         session_id=session_id,

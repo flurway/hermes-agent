@@ -3264,7 +3264,13 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
             if skip_tool_execution_middleware:
                 dispatch_kwargs["skip_tool_execution_middleware"] = True
             if function_name == "execute_code":
-                dispatch_kwargs["authority_agent"] = agent
+                from agent.state_validation_authority import (
+                    capture_state_validation_authority,
+                )
+
+                dispatch_kwargs["state_validation_authority"] = (
+                    capture_state_validation_authority(agent)
+                )
             return _ra().handle_function_call(
                 function_name,
                 next_args,

@@ -60,6 +60,15 @@ from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context
 logger = logging.getLogger(__name__)
 
 
+def _capture_execute_code_authority(agent):
+    """Capture trusted nested-RPC identity at the real executor seam."""
+    from agent.state_validation_authority import (
+        capture_state_validation_authority,
+    )
+
+    return capture_state_validation_authority(agent)
+
+
 def _ensure_file_checkpoint(
     agent,
     function_name: str,
@@ -2443,8 +2452,10 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                             tool_request_middleware_trace=list(middleware_trace),
                             enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                             disabled_toolsets=getattr(agent, "disabled_toolsets", None),
-                            authority_agent=(
-                                agent if function_name == "execute_code" else None
+                            state_validation_authority=(
+                                _capture_execute_code_authority(agent)
+                                if function_name == "execute_code"
+                                else None
                             ),
                         )
 
@@ -2528,8 +2539,10 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                             tool_request_middleware_trace=list(middleware_trace),
                             enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                             disabled_toolsets=getattr(agent, "disabled_toolsets", None),
-                            authority_agent=(
-                                agent if function_name == "execute_code" else None
+                            state_validation_authority=(
+                                _capture_execute_code_authority(agent)
+                                if function_name == "execute_code"
+                                else None
                             ),
                         )
 

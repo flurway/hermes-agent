@@ -655,13 +655,14 @@ _NESTED_RPC_HOST_OWNED_FIELDS = frozenset(
         "turn_id",
         "api_request_id",
         "authority_agent",
+        "state_validation_authority",
     }
 )
 
 
 def _dispatch_nested_tool_rpc(
     *,
-    authority_agent,
+    state_validation_authority,
     function_name: str,
     function_args: Any,
     task_id: str,
@@ -686,7 +687,7 @@ def _dispatch_nested_tool_rpc(
     # transport primitive cannot overwrite values supplied by the host.
     for field in _NESTED_RPC_HOST_OWNED_FIELDS:
         args.pop(field, None)
-    if authority_agent is None:
+    if state_validation_authority is None:
         # Backward-compatible direct execute_code() callers do not have an
         # AIAgent runtime. Real Agent tool execution always supplies one.
         return handle_function_call(
@@ -696,7 +697,7 @@ def _dispatch_nested_tool_rpc(
         )
 
     trusted_session_id = str(
-        getattr(authority_agent, "session_id", "") or ""
+        getattr(state_validation_authority, "session_id", "") or ""
     )
     if not trusted_session_id:
         return tool_error(
@@ -704,51 +705,49 @@ def _dispatch_nested_tool_rpc(
         )
     trusted_tool_call_id = f"execute-code-rpc:{uuid.uuid4().hex}"
 
-    def _execute(final_args: dict[str, Any]) -> str:
-        return handle_function_call(
-            function_name,
-            final_args,
-            task_id=task_id,
-            tool_call_id=trusted_tool_call_id,
-            session_id=trusted_session_id,
-            turn_id=str(
-                getattr(authority_agent, "_current_turn_id", "") or ""
-            ),
-            api_request_id=str(
-                getattr(
-                    authority_agent,
-                    "_current_api_request_id",
-                    "",
-                )
-                or ""
-            ),
-            enabled_tools=list(allowed_tools),
-            skip_pre_tool_call_hook=True,
-            skip_tool_request_middleware=True,
-            skip_tool_execution_middleware=True,
-            enabled_toolsets=getattr(
-                authority_agent,
-                "enabled_toolsets",
-                None,
-            ),
-            disabled_toolsets=getattr(
-                authority_agent,
-                "disabled_toolsets",
-                None,
-            ),
+    def _nested_explicit_pre_dispatch(
+        final_name: str,
+        final_args: dict[str, Any],
+    ) -> Optional[str]:
+        if final_name not in {"write_file", "patch"}:
+            return None
+        from agent.state_validation_gates import (
+            StateValidationBlock,
+            validate_pre_execution,
         )
+        from agent.state_validation_runtime import state_validation_enabled
 
-    from agent.tool_executor import _run_agent_tool_execution_middleware
+        if (
+            state_validation_enabled(state_validation_authority)
+            and getattr(state_validation_authority, "_session_db", None) is None
+        ):
+            return StateValidationBlock(
+                layer="nested_authority",
+                reason=(
+                    "nested execute_code mutation has no trusted State "
+                    "Validation database identity"
+                ),
+                recommended_next_action=(
+                    "Retry only after the outer Agent session database is bound."
+                ),
+            ).to_tool_result()
+        block = validate_pre_execution(
+            state_validation_authority,
+            function_name=final_name,
+            final_args=final_args,
+            effective_task_id=task_id or "default",
+        )
+        return block.to_tool_result() if block is not None else None
 
-    managed = _run_agent_tool_execution_middleware(
-        authority_agent,
-        function_name=function_name,
-        function_args=args,
-        effective_task_id=task_id or "default",
+    return handle_function_call(
+        function_name,
+        args,
+        task_id=task_id,
         tool_call_id=trusted_tool_call_id,
-        execute=_execute,
+        session_id=trusted_session_id,
+        enabled_tools=list(allowed_tools),
+        internal_pre_dispatch=_nested_explicit_pre_dispatch,
     )
-    return managed.result
 
 
 def _rpc_server_loop(
@@ -760,7 +759,7 @@ def _rpc_server_loop(
     allowed_tools: frozenset,
     stop_event: threading.Event,
     rpc_token: str,
-    authority_agent=None,
+    state_validation_authority=None,
 ):
     """
     Accept one client connection and dispatch tool-call requests until
@@ -847,7 +846,7 @@ def _rpc_server_loop(
                 try:
                     with thread_scoped_silence():
                         result = _dispatch_nested_tool_rpc(
-                            authority_agent=authority_agent,
+                            state_validation_authority=state_validation_authority,
                             function_name=tool_name,
                             function_args=tool_args,
                             task_id=task_id,
@@ -1033,7 +1032,7 @@ def _rpc_poll_loop(
     allowed_tools: frozenset,
     stop_event: threading.Event,
     rpc_token: str,
-    authority_agent=None,
+    state_validation_authority=None,
 ):
     """Poll the remote filesystem for tool call requests and dispatch them.
 
@@ -1125,7 +1124,7 @@ def _rpc_poll_loop(
                     try:
                         with thread_scoped_silence():
                             tool_result = _dispatch_nested_tool_rpc(
-                                authority_agent=authority_agent,
+                                state_validation_authority=state_validation_authority,
                                 function_name=tool_name,
                                 function_args=tool_args,
                                 task_id=task_id,
@@ -1172,7 +1171,7 @@ def _execute_remote(
     code: str,
     task_id: Optional[str],
     enabled_tools: Optional[List[str]],
-    authority_agent=None,
+    state_validation_authority=None,
 ) -> str:
     """Run a script on the remote terminal backend via file-based RPC.
 
@@ -1245,7 +1244,8 @@ def _execute_remote(
             args=(
                 env, f"{sandbox_dir}/rpc", effective_task_id,
                 tool_call_log, tool_call_counter, max_tool_calls,
-                sandbox_tools, stop_event, rpc_token, authority_agent,
+                sandbox_tools, stop_event, rpc_token,
+                state_validation_authority,
             ),
             daemon=True,
         )
@@ -1365,7 +1365,7 @@ def execute_code(
     code: str,
     task_id: Optional[str] = None,
     enabled_tools: Optional[List[str]] = None,
-    authority_agent=None,
+    state_validation_authority=None,
 ) -> str:
     """
     Run a Python script in a sandboxed child process with RPC access
@@ -1379,6 +1379,9 @@ def execute_code(
         task_id:       Session task ID for tool isolation (terminal env, etc.).
         enabled_tools: Tool names enabled in the current session. The sandbox
                        gets the intersection with SANDBOX_ALLOWED_TOOLS.
+        state_validation_authority: Host-only session/SessionDB identity for
+                       nested explicit mutation validation. Never serialized
+                       into the sandbox or exposed in the tool schema.
 
     Returns:
         JSON string with execution results.
@@ -1435,7 +1438,7 @@ def execute_code(
             code,
             task_id,
             enabled_tools,
-            authority_agent=authority_agent,
+            state_validation_authority=state_validation_authority,
         )
 
     # --- Local execution path (UDS) --- below this line is unchanged ---
@@ -1531,7 +1534,7 @@ def execute_code(
             args=(
                 server_sock, task_id, tool_call_log,
                 tool_call_counter, max_tool_calls, sandbox_tools, stop_event,
-                rpc_token, authority_agent,
+                rpc_token, state_validation_authority,
             ),
             daemon=True,
         )
@@ -2316,7 +2319,9 @@ def _execute_code_handler(args: dict, **kwargs) -> str:
         code=code or "",
         task_id=kwargs.get("task_id"),
         enabled_tools=kwargs.get("enabled_tools"),
-        authority_agent=kwargs.get("authority_agent"),
+        state_validation_authority=kwargs.get(
+            "state_validation_authority"
+        ),
     )
 
 
