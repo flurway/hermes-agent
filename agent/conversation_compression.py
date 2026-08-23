@@ -80,6 +80,13 @@ from tools.task_state_models import TASK_STATE_PROMPT_HEADER
 
 logger = logging.getLogger(__name__)
 
+# Request-only marker used by same-session resume. The value is a freshly
+# formatted authoritative TaskState projection. SessionDB's fixed message-row
+# projection never persists this underscore-prefixed field, and the API builder
+# consumes/removes it before provider dispatch. Keeping the projection out of
+# message ``content`` avoids accumulating one durable snapshot per resume.
+TASK_STATE_RESUME_PROJECTION_KEY = "_task_state_resume_projection"
+
 # Terminal compression outcomes published by host/hygiene timeout or cooldown
 # writers. Detached heartbeat workers must not clobber these back to
 # agent.compression after cancel (otherwise timeout is unobservable). Observing
@@ -2040,16 +2047,20 @@ def _strip_stale_control_plane_snapshots_from_messages(messages: list) -> None:
     for message in messages:
         if not isinstance(message, dict):
             continue
+        message.pop(TASK_STATE_RESUME_PROJECTION_KEY, None)
         content = message.get("content")
         stripped = _strip_stale_control_plane_snapshots(content)
         if stripped != content:
             message["content"] = stripped
 
 
-def _task_state_snapshot_for_compaction(agent: Any, *, in_place: bool) -> str:
-    """Reload and format current authority for an in-place boundary only."""
-    if not in_place:
-        return ""
+def _task_state_snapshot_for_session(agent: Any) -> str:
+    """Reload and format the current session's authoritative TaskState.
+
+    Conversation text, TodoStore, and older prompt snapshots are never
+    consulted. TaskStateManager remains the single reconstruction path, so its
+    persisted-version corruption checks apply equally to compaction and resume.
+    """
     from agent.state_validation_runtime import state_validation_enabled
 
     if not state_validation_enabled(agent):
@@ -2063,6 +2074,119 @@ def _task_state_snapshot_for_compaction(agent: Any, *, in_place: bool) -> str:
 
     snapshot = TaskStateManager(session_db, session_id).snapshot()
     return snapshot.format_for_prompt() or ""
+
+
+def _task_state_snapshot_for_compaction(agent: Any, *, in_place: bool) -> str:
+    """Reload and format current authority for an in-place boundary only."""
+    if not in_place:
+        return ""
+    return _task_state_snapshot_for_session(agent)
+
+
+def _strip_stale_task_state_snapshot(content: Any) -> Any:
+    """Remove only TaskState projection text, preserving any Todo snapshot."""
+    if isinstance(content, str):
+        index = content.find(TASK_STATE_PROMPT_HEADER)
+        if index < 0:
+            return content
+        return content[:index].rstrip()
+    if isinstance(content, list):
+        stripped_parts = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "text":
+                stripped_parts.append(part)
+                continue
+            text = str(part.get("text") or "")
+            stripped = _strip_stale_task_state_snapshot(text)
+            if stripped == text:
+                stripped_parts.append(part)
+            elif stripped:
+                updated = dict(part)
+                updated["text"] = stripped
+                stripped_parts.append(updated)
+        return stripped_parts
+    return content
+
+
+def refresh_task_state_snapshot_for_resume(agent: Any, messages: list) -> str:
+    """Refresh the request-only TaskState projection for a resumed session.
+
+    ``messages`` is the working shallow copy of caller-supplied history. Rows
+    that change are replaced copy-on-write and marked already durable, so an
+    append-only flush cannot duplicate rewritten history. The newest existing
+    projection position is reused; if none exists, the turn prologue attaches
+    the returned projection to the new current-user message.
+
+    An empty return still means stale/forged projections were stripped. Any
+    reconstruction/corruption error intentionally propagates to the caller.
+    """
+    snapshot_text = _task_state_snapshot_for_session(agent)
+    anchor_index: Optional[int] = None
+
+    for index, message in enumerate(list(messages)):
+        if not isinstance(message, dict):
+            continue
+        marker_present = isinstance(
+            message.get(TASK_STATE_RESUME_PROJECTION_KEY), str
+        )
+        content = message.get("content")
+        api_content = message.get("api_content")
+        content_has_snapshot = (
+            isinstance(content, str) and TASK_STATE_PROMPT_HEADER in content
+        ) or (
+            isinstance(content, list)
+            and TASK_STATE_PROMPT_HEADER in _message_text({"content": content})
+        )
+        api_has_snapshot = (
+            isinstance(api_content, str)
+            and TASK_STATE_PROMPT_HEADER in api_content
+        )
+        if not (marker_present or content_has_snapshot or api_has_snapshot):
+            continue
+
+        updated = dict(message)
+        updated.pop(TASK_STATE_RESUME_PROJECTION_KEY, None)
+        if content_has_snapshot:
+            updated["content"] = _strip_stale_task_state_snapshot(content)
+        if api_has_snapshot:
+            stripped_api = _strip_stale_task_state_snapshot(api_content)
+            if stripped_api:
+                updated["api_content"] = stripped_api
+            else:
+                updated.pop("api_content", None)
+
+        # Copy-on-write breaks the identity-based conversation_history skip.
+        # These are already-durable history rows, so carry the equivalent
+        # intrinsic marker explicitly and prevent a duplicate append.
+        updated["_db_persisted"] = True
+        messages[index] = updated
+        if updated.get("role") == "user":
+            anchor_index = index
+
+    if snapshot_text and anchor_index is not None:
+        anchored = dict(messages[anchor_index])
+        anchored[TASK_STATE_RESUME_PROJECTION_KEY] = snapshot_text
+        anchored["_db_persisted"] = True
+        messages[anchor_index] = anchored
+
+    return snapshot_text
+
+
+def apply_task_state_resume_projection(api_message: dict[str, Any]) -> bool:
+    """Materialize a request-only resume projection on one API message."""
+    snapshot_text = api_message.pop(TASK_STATE_RESUME_PROJECTION_KEY, None)
+    if not isinstance(snapshot_text, str) or not snapshot_text:
+        return False
+
+    from agent.context_compressor import _append_text_to_content
+
+    content = api_message.get("content")
+    separator = "\n\n" if _message_text({"content": content}).strip() else ""
+    api_message["content"] = _append_text_to_content(
+        content,
+        f"{separator}{snapshot_text}",
+    )
+    return True
 
 
 def _inject_control_plane_snapshot(

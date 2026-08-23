@@ -34,9 +34,11 @@ from typing import Any, Dict, List, Mapping, Optional
 from agent.conversation_compression import (
     IDLE_COMPACTION_STATUS_TEMPLATE,
     PREFLIGHT_COMPRESSION_STATUS_TEMPLATE,
+    TASK_STATE_RESUME_PROJECTION_KEY,
     compression_skipped_due_to_lock,
     conversation_history_after_compression,
     recover_rotated_compression_session,
+    refresh_task_state_snapshot_for_resume,
 )
 from agent.context_engine import automatic_compaction_status_message
 from agent.iteration_budget import IterationBudget
@@ -652,6 +654,21 @@ def build_turn_context(
     if conversation_history and not agent._todo_store.has_items():
         agent._hydrate_todo_store(conversation_history)
 
+    # Same-session resume projection. Todo hydration above remains an
+    # independent planning-view concern; authoritative TaskState is reloaded
+    # directly from session_task_state for the agent's final current session_id.
+    # Existing or forged prompt snapshots are stripped from this request view
+    # and never replayed into authority. Reconstruction errors are deliberately
+    # not swallowed: corrupted durable safety state must fail explicitly.
+    task_state_resume_snapshot = refresh_task_state_snapshot_for_resume(
+        agent, messages
+    )
+    task_state_resume_anchored = any(
+        isinstance(message, dict)
+        and bool(message.get(TASK_STATE_RESUME_PROJECTION_KEY))
+        for message in messages
+    )
+
     # Hydrate per-session nudge counters from persisted history (issue #22357).
     if conversation_history and agent._user_turn_count == 0:
         prior_user_turns = sum(
@@ -679,6 +696,10 @@ def build_turn_context(
             user_msg["display_metadata"] = persist_user_display_metadata
 
     append_message(messages, user_msg)
+    if task_state_resume_snapshot and not task_state_resume_anchored:
+        # Request-only metadata: the API builder materializes it in the model
+        # view, while SessionDB persists only the user's clean content.
+        user_msg[TASK_STATE_RESUME_PROJECTION_KEY] = task_state_resume_snapshot
     current_turn_user_idx = len(messages) - 1
     agent._persist_user_message_idx = current_turn_user_idx
 

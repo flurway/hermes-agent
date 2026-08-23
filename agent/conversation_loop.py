@@ -32,6 +32,7 @@ from agent.conversation_compression import (
     COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE,
     COMPRESSION_RETRY_TOO_LARGE_STATUS_TEMPLATE,
     PRE_API_COMPRESSION_STATUS_TEMPLATE,
+    apply_task_state_resume_projection,
     compression_skipped_due_to_lock,
     conversation_history_after_compression,
 )
@@ -2170,6 +2171,13 @@ def run_conversation(
                 # would rewrite on reload — see the capture in
                 # ``_flush_messages_to_session_db``).
                 api_msg["content"] = _api_content
+
+            # Phase 5C: materialize the same-session resume projection only on
+            # this provider-bound copy. The marker is consumed here, so it can
+            # neither reach strict APIs nor accumulate in durable Conversation.
+            # Its text came from the current session's SQLite TaskState, never
+            # from a historical prompt snapshot.
+            apply_task_state_resume_projection(api_msg)
 
             # For ALL assistant messages, pass reasoning back to the API
             # This ensures multi-turn reasoning context is preserved
