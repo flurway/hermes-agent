@@ -5737,6 +5737,21 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     time.time(),
                 ),
             )
+            # Phase 5D: publish authoritative State Validation state in this
+            # SAME transaction as the compression child. The helper performs
+            # direct SQL on ``conn`` (no nested _execute_write), is a no-op
+            # while the lazy side table/parent row is absent, and preserves the
+            # parent's exact state_json + state_version. Feature enablement is
+            # intentionally irrelevant to durable lifecycle continuity.
+            from hermes_state_task_state import (
+                copy_task_state_for_compression_child,
+            )
+
+            copy_task_state_for_compression_child(
+                conn,
+                parent_session_id,
+                child_session_id,
+            )
             total_messages, total_tool_calls = self._insert_message_rows(
                 conn, child_session_id, messages
             )

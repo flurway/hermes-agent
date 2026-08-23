@@ -41,6 +41,44 @@ class TaskStateVersionConflictError(RuntimeError):
         )
 
 
+def copy_task_state_for_compression_child(
+    conn,
+    parent_session_id: str,
+    child_session_id: str,
+    *,
+    updated_at: Optional[float] = None,
+) -> int:
+    """Clone a parent's authoritative row inside the caller's transaction.
+
+    ``SessionDB.publish_compression_child`` owns the surrounding
+    ``BEGIN IMMEDIATE`` transaction and passes its live connection here. This
+    helper must therefore execute direct SQL only: calling SessionDB's write
+    funnel would create a nested transaction and break atomic publication.
+
+    State Validation storage is lazy. If the side table does not exist, or the
+    parent has never acquired authoritative state, rotation is a no-op and no
+    empty child row is synthesized. A real row is copied byte-for-byte except
+    for its session key and publication timestamp; both the JSON-embedded and
+    SQLite ``state_version`` values remain unchanged.
+    """
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type = 'table' AND name = 'session_task_state'"
+    ).fetchone()
+    if table is None:
+        return 0
+
+    published_at = time.time() if updated_at is None else float(updated_at)
+    cursor = conn.execute(
+        "INSERT INTO session_task_state "
+        "(session_id, state_json, state_version, updated_at) "
+        "SELECT ?, state_json, state_version, ? "
+        "FROM session_task_state WHERE session_id = ?",
+        (child_session_id, published_at, parent_session_id),
+    )
+    return max(0, int(cursor.rowcount))
+
+
 class SessionTaskStateStore:
     """SQLite persistence API for one authoritative task-state row per session."""
 
