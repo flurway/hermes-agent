@@ -18,8 +18,11 @@ from tools.task_state_models import (
     TaskStateCorruptionError,
     TaskStateError,
     TaskStateSnapshot,
+    TASK_STATE_PROMPT_HEADER,
+    TASK_STATE_PROMPT_MAX_CHARS,
     ToolResultProvenance,
     ValidityStatus,
+    format_task_state_for_prompt,
 )
 
 __all__ = [
@@ -34,8 +37,11 @@ __all__ = [
     "TaskStateCorruptionError",
     "TaskStateError",
     "TaskStateManager",
+    "TASK_STATE_PROMPT_HEADER",
+    "TASK_STATE_PROMPT_MAX_CHARS",
     "TaskStateSnapshot",
     "TaskStateVersionConflictError",
     "ToolResultProvenance",
     "ValidityStatus",
+    "format_task_state_for_prompt",
 ]

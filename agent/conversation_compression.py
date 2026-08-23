@@ -76,6 +76,7 @@ from agent.model_metadata import (
     estimate_request_tokens_rough,
 )
 from agent.session_activity import ActivityProvenance, normalize_activity_provenance
+from tools.task_state_models import TASK_STATE_PROMPT_HEADER
 
 logger = logging.getLogger(__name__)
 
@@ -1923,6 +1924,7 @@ _SYNTHETIC_USER_PREFIXES = (
     "[System: The previous response was cut off",
     "[System: Your previous tool call",
     "[Your active task list was preserved across context compression]",
+    TASK_STATE_PROMPT_HEADER,
     "[IMPORTANT: Background process ",
 )
 
@@ -1942,6 +1944,7 @@ def _message_text(message: Any) -> str:
 
 _SYNTHETIC_USER_FLAGS = (
     "_todo_snapshot_synthetic",
+    "_task_state_snapshot_synthetic",
     "_empty_recovery_synthetic",
     "_verification_stop_synthetic",
     "_pre_verify_synthetic",
@@ -2001,6 +2004,108 @@ def _strip_stale_todo_snapshot(content: Any) -> Any:
             )
         ]
     return content
+
+
+def _strip_stale_control_plane_snapshots(content: Any) -> Any:
+    """Remove prior Todo/TaskState projections while preserving real content."""
+    from tools.todo_tool import TODO_INJECTION_HEADER
+
+    headers = (TODO_INJECTION_HEADER, TASK_STATE_PROMPT_HEADER)
+    if isinstance(content, str):
+        indices = [content.find(header) for header in headers]
+        indices = [index for index in indices if index >= 0]
+        if not indices:
+            return content
+        return content[:min(indices)].rstrip()
+    if isinstance(content, list):
+        stripped_parts = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "text":
+                stripped_parts.append(part)
+                continue
+            text = str(part.get("text") or "")
+            stripped = _strip_stale_control_plane_snapshots(text)
+            if stripped == text:
+                stripped_parts.append(part)
+            elif stripped:
+                updated = dict(part)
+                updated["text"] = stripped
+                stripped_parts.append(updated)
+        return stripped_parts
+    return content
+
+
+def _strip_stale_control_plane_snapshots_from_messages(messages: list) -> None:
+    """Strip every surviving old projection before adding the latest one."""
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        stripped = _strip_stale_control_plane_snapshots(content)
+        if stripped != content:
+            message["content"] = stripped
+
+
+def _task_state_snapshot_for_compaction(agent: Any, *, in_place: bool) -> str:
+    """Reload and format current authority for an in-place boundary only."""
+    if not in_place:
+        return ""
+    from agent.state_validation_runtime import state_validation_enabled
+
+    if not state_validation_enabled(agent):
+        return ""
+    session_db = getattr(agent, "_session_db", None)
+    session_id = str(getattr(agent, "session_id", "") or "")
+    if session_db is None or not session_id:
+        return ""
+
+    from tools.task_state_manager import TaskStateManager
+
+    snapshot = TaskStateManager(session_db, session_id).snapshot()
+    return snapshot.format_for_prompt() or ""
+
+
+def _inject_control_plane_snapshot(
+    compressed: list,
+    snapshot_text: str,
+    *,
+    has_todo_snapshot: bool,
+    has_task_state_snapshot: bool,
+) -> None:
+    """Inject one refreshed control-plane view without adding user/user roles."""
+    if not snapshot_text:
+        return
+    from agent.context_compressor import _append_text_to_content
+
+    tail = (
+        compressed[-1]
+        if compressed and isinstance(compressed[-1], dict)
+        else None
+    )
+    if tail is not None and tail.get("role") == "user":
+        existing = tail.get("content")
+        separator = "\n\n" if _message_text(tail).strip() else ""
+        tail["content"] = _append_text_to_content(
+            existing,
+            f"{separator}{snapshot_text}",
+        )
+        probe = {key: value for key, value in tail.items() if key != "content"}
+        probe["content"] = existing
+        if not _is_real_user_message(probe):
+            tail.pop("_todo_snapshot_synthetic", None)
+            tail.pop("_task_state_snapshot_synthetic", None)
+            if has_todo_snapshot:
+                tail["_todo_snapshot_synthetic"] = True
+            if has_task_state_snapshot:
+                tail["_task_state_snapshot_synthetic"] = True
+        return
+
+    row = {"role": "user", "content": snapshot_text}
+    if has_todo_snapshot:
+        row["_todo_snapshot_synthetic"] = True
+    if has_task_state_snapshot:
+        row["_task_state_snapshot_synthetic"] = True
+    compressed.append(row)
 
 
 # Retention-parity notice (#84718): compaction re-injects the todo list
@@ -3262,6 +3367,11 @@ def compress_context(
                         "check auxiliary.compression.model in config.yaml."
                     )
 
+        # Snapshot rows are a lossy model view, never authority. Strip every
+        # surviving projection from an earlier boundary before reloading the
+        # latest Todo/TaskState views, including when the new view is empty.
+        _strip_stale_control_plane_snapshots_from_messages(compressed)
+
         todo_snapshot = agent._todo_store.format_for_injection()
         if todo_snapshot:
             # Retention parity (#84718): the snapshot below re-injects the
@@ -3274,54 +3384,20 @@ def compress_context(
             _reload_notice = _pruned_skill_reload_notice(compressed)
             if _reload_notice:
                 todo_snapshot = f"{todo_snapshot}\n\n{_reload_notice}"
-            # Fold the snapshot into a trailing REAL user message so
-            # compression never introduces a synthetic user/user pair. Any
-            # snapshot merged at an earlier boundary is stripped first so
-            # repeated compactions refresh rather than accumulate todo state
-            # (#26981). Scaffolding tails (continuation marker, summary
-            # handoff, a bare stale snapshot row) must never absorb the
-            # snapshot: merging would upgrade them to "real user" evidence
-            # and break zero-user provenance (#69292), so those keep the
-            # flagged standalone append and the real-user preservation pass
-            # continues to see todo scaffolding, not human intent.
-            from agent.context_compressor import _append_text_to_content
 
-            merged = False
-            _tail = (
-                compressed[-1]
-                if compressed and isinstance(compressed[-1], dict)
-                else None
-            )
-            if _tail is not None and _tail.get("role") == "user":
-                _stripped = _strip_stale_todo_snapshot(_tail.get("content"))
-                _probe = {
-                    key: value for key, value in _tail.items() if key != "content"
-                }
-                _probe["content"] = _stripped
-                if _is_real_user_message(_probe):
-                    _snapshot_text = (
-                        f"\n\n{todo_snapshot}"
-                        if isinstance(_stripped, str) and _stripped
-                        else todo_snapshot
-                    )
-                    _tail["content"] = _append_text_to_content(
-                        _stripped, _snapshot_text
-                    )
-                    merged = True
-                elif _stripped != _tail.get("content") and not _message_text(
-                    {"role": "user", "content": _stripped}
-                ).strip():
-                    # The tail was nothing but an earlier snapshot row —
-                    # refresh it in place instead of stacking a duplicate.
-                    _tail["content"] = todo_snapshot
-                    _tail["_todo_snapshot_synthetic"] = True
-                    merged = True
-            if not merged:
-                compressed.append({
-                    "role": "user",
-                    "content": todo_snapshot,
-                    "_todo_snapshot_synthetic": True,
-                })
+        task_state_snapshot = _task_state_snapshot_for_compaction(
+            agent,
+            in_place=in_place,
+        )
+        snapshot_blocks = [
+            block for block in (todo_snapshot, task_state_snapshot) if block
+        ]
+        _inject_control_plane_snapshot(
+            compressed,
+            "\n\n".join(snapshot_blocks),
+            has_todo_snapshot=bool(todo_snapshot),
+            has_task_state_snapshot=bool(task_state_snapshot),
+        )
         _ensure_compressed_has_user_turn(messages, compressed)
 
         cached_system_prompt = agent._cached_system_prompt

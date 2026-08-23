@@ -41,6 +41,7 @@ from agent.model_metadata import (
 )
 from agent.redact import redact_sensitive_text
 from agent.turn_context import drop_stale_api_content
+from tools.task_state_models import TASK_STATE_PROMPT_HEADER
 from tools.todo_tool import TODO_INJECTION_HEADER
 
 logger = logging.getLogger(__name__)
@@ -760,6 +761,7 @@ def _synthetic_user_row(content: str) -> bool:
     _synthetic_prefixes = (
         "[System:", "[CONTEXT", "[PRIOR CONTEXT", "[IMPORTANT: Background",
         "[Your active task list", "[Planning state preserved",
+        TASK_STATE_PROMPT_HEADER,
         "[ASYNC DELEGATION", "[OUT-OF-BAND",
         "Cronjob Response:",
     )
@@ -5073,6 +5075,8 @@ This compaction should PRIORITISE preserving all information related to the focu
             _BACKGROUND_PROCESS_NOTIFICATION_PREFIX
         ) or text.startswith(
             TODO_INJECTION_HEADER + "\n"
+        ) or text.startswith(
+            TASK_STATE_PROMPT_HEADER + "\n"
         ) or text.startswith(
             _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX
         )

@@ -7,6 +7,26 @@ from enum import Enum
 from typing import Any, Optional
 
 
+TASK_STATE_PROMPT_HEADER = (
+    "[Authoritative Task State Snapshot — read-only]"
+)
+TASK_STATE_PROMPT_MAX_CHARS = 7_200
+TASK_STATE_PROMPT_FIELD_MAX_CHARS = 240
+TASK_STATE_PROMPT_ENTRY_MAX_CHARS = 600
+TASK_STATE_PROMPT_MAX_IN_PROGRESS_ACTIONS = 6
+TASK_STATE_PROMPT_MAX_PRECONDITIONS_PER_ACTION = 4
+TASK_STATE_PROMPT_MAX_EVIDENCE = 10
+TASK_STATE_PROMPT_MAX_INVALIDATED_ACTIONS = 8
+TASK_STATE_PROMPT_MAX_ACTIVE_CONSTRAINTS = 8
+TASK_STATE_PROMPT_MAX_TARGETS_PER_CONSTRAINT = 6
+
+_TASK_STATE_ACTION_SECTION_MAX_CHARS = 2_200
+_TASK_STATE_INVALIDATED_SECTION_MAX_CHARS = 1_200
+_TASK_STATE_CONSTRAINT_SECTION_MAX_CHARS = 1_800
+_TASK_STATE_EVIDENCE_SECTION_MAX_CHARS = 1_400
+_PROMPT_TRUNCATION_MARKER = "… [bounded snapshot truncated]"
+
+
 class ExecutionStatus(str, Enum):
     PENDING = "pending"
     IN_PROGRESS = "in_progress"
@@ -113,6 +133,10 @@ class TaskStateSnapshot:
     tool_results: dict[str, ToolResultProvenance] = field(default_factory=dict)
     state_version: int = 0
 
+    def format_for_prompt(self) -> Optional[str]:
+        """Render a bounded, read-only model view of authoritative state."""
+        return format_task_state_for_prompt(self)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "state_version": self.state_version,
@@ -154,6 +178,180 @@ class TaskStateSnapshot:
             raise TaskStateCorruptionError(
                 f"invalid persisted task state: {exc}"
             ) from exc
+
+
+def format_task_state_for_prompt(snapshot: TaskStateSnapshot) -> Optional[str]:
+    """Project authoritative state without exposing raw Tool Result data.
+
+    This formatter is intentionally lossy and bounded. ``session_task_state``
+    remains the authority; this text is only a post-compaction model view.
+    """
+    in_progress = [
+        action
+        for action in snapshot.actions.values()
+        if action.execution_status is ExecutionStatus.IN_PROGRESS
+    ]
+    invalidated = [
+        action
+        for action in snapshot.actions.values()
+        if action.validity is ValidityStatus.INVALIDATED
+    ]
+    active_constraints = [
+        constraint
+        for constraint in snapshot.constraints.values()
+        if constraint.status is ConstraintStatus.ACTIVE
+    ]
+    recent_evidence = sorted(
+        (
+            (index, evidence)
+            for index, evidence in enumerate(snapshot.evidence.values())
+            if not evidence.is_retracted
+        ),
+        key=lambda item: (item[1].created_turn, item[0]),
+        reverse=True,
+    )
+
+    if not (in_progress or invalidated or active_constraints or recent_evidence):
+        return None
+
+    sections: list[str] = []
+    if in_progress:
+        entries: list[str] = []
+        for action in in_progress:
+            lines = [
+                f"- {_prompt_text(action.id)}: {_prompt_text(action.content)} "
+                f"[validity={action.validity.value}]"
+            ]
+            preconditions = action.preconditions[
+                :TASK_STATE_PROMPT_MAX_PRECONDITIONS_PER_ACTION
+            ]
+            if preconditions:
+                for precondition in preconditions:
+                    status = "NEGATED" if precondition.is_negated else "required"
+                    lines.append(
+                        f"  - {_prompt_text(precondition.id)} [{status}]: "
+                        f"{_prompt_text(precondition.description)}"
+                    )
+                omitted = len(action.preconditions) - len(preconditions)
+                if omitted:
+                    lines.append(f"  - … {omitted} more precondition(s) omitted")
+            else:
+                lines.append("  - Preconditions: none recorded")
+            entries.append(_prompt_entry("\n".join(lines)))
+        sections.append(
+            _bounded_prompt_section(
+                "IN_PROGRESS Actions + Preconditions",
+                entries,
+                item_limit=TASK_STATE_PROMPT_MAX_IN_PROGRESS_ACTIONS,
+                char_limit=_TASK_STATE_ACTION_SECTION_MAX_CHARS,
+            )
+        )
+
+    if invalidated:
+        entries = [
+            _prompt_entry(
+                f"- {_prompt_text(action.id)}: "
+                f"{_prompt_text(action.invalidation_reason or 'reason unavailable')}"
+            )
+            for action in invalidated
+        ]
+        sections.append(
+            _bounded_prompt_section(
+                "INVALIDATED Actions",
+                entries,
+                item_limit=TASK_STATE_PROMPT_MAX_INVALIDATED_ACTIONS,
+                char_limit=_TASK_STATE_INVALIDATED_SECTION_MAX_CHARS,
+            )
+        )
+
+    if active_constraints:
+        entries = []
+        for constraint in active_constraints:
+            targets = constraint.prohibited_targets[
+                :TASK_STATE_PROMPT_MAX_TARGETS_PER_CONSTRAINT
+            ]
+            target_text = ", ".join(_prompt_text(item) for item in targets) or "*"
+            omitted_targets = len(constraint.prohibited_targets) - len(targets)
+            if omitted_targets:
+                target_text += f", … +{omitted_targets} more"
+            effect_text = ", ".join(
+                effect.value for effect in constraint.prohibited_effects
+            ) or "unspecified"
+            entries.append(
+                _prompt_entry(
+                    f"- {_prompt_text(constraint.id)}: "
+                    f"targets=[{target_text}]; effects=[{effect_text}]; "
+                    f"reason={_prompt_text(constraint.invalidation_reason)}"
+                )
+            )
+        sections.append(
+            _bounded_prompt_section(
+                "ACTIVE Constraints",
+                entries,
+                item_limit=TASK_STATE_PROMPT_MAX_ACTIVE_CONSTRAINTS,
+                char_limit=_TASK_STATE_CONSTRAINT_SECTION_MAX_CHARS,
+            )
+        )
+
+    if recent_evidence:
+        entries = [
+            _prompt_entry(
+                f"- {_prompt_text(evidence.id)}: {_prompt_text(evidence.fact)}"
+            )
+            for _, evidence in recent_evidence
+        ]
+        sections.append(
+            _bounded_prompt_section(
+                "Recent verified Evidence (raw Tool Results omitted)",
+                entries,
+                item_limit=TASK_STATE_PROMPT_MAX_EVIDENCE,
+                char_limit=_TASK_STATE_EVIDENCE_SECTION_MAX_CHARS,
+            )
+        )
+
+    rendered = (
+        f"{TASK_STATE_PROMPT_HEADER}\n"
+        f"state_version: {snapshot.state_version}\n"
+        "This is a read-only projection. Do not infer missing history from it.\n\n"
+        + "\n\n".join(sections)
+    )
+    if len(rendered) > TASK_STATE_PROMPT_MAX_CHARS:
+        keep = TASK_STATE_PROMPT_MAX_CHARS - len(_PROMPT_TRUNCATION_MARKER) - 1
+        rendered = rendered[:keep].rstrip() + "\n" + _PROMPT_TRUNCATION_MARKER
+    return rendered
+
+
+def _prompt_text(value: Any) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= TASK_STATE_PROMPT_FIELD_MAX_CHARS:
+        return text
+    keep = TASK_STATE_PROMPT_FIELD_MAX_CHARS - len(" …[truncated]")
+    return text[:keep].rstrip() + " …[truncated]"
+
+
+def _prompt_entry(value: str) -> str:
+    if len(value) <= TASK_STATE_PROMPT_ENTRY_MAX_CHARS:
+        return value
+    keep = TASK_STATE_PROMPT_ENTRY_MAX_CHARS - len(" …[truncated]")
+    return value[:keep].rstrip() + " …[truncated]"
+
+
+def _bounded_prompt_section(
+    title: str,
+    entries: list[str],
+    *,
+    item_limit: int,
+    char_limit: int,
+) -> str:
+    selected = entries[:item_limit]
+    omitted = len(entries) - len(selected)
+    if omitted:
+        selected.append(f"- … {omitted} more item(s) omitted")
+    rendered = title + "\n" + "\n".join(selected)
+    if len(rendered) <= char_limit:
+        return rendered
+    keep = char_limit - len(_PROMPT_TRUNCATION_MARKER) - 1
+    return rendered[:keep].rstrip() + "\n" + _PROMPT_TRUNCATION_MARKER
 
 
 def encode(value: Any) -> Any:
